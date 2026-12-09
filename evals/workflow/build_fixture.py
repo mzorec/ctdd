@@ -151,10 +151,10 @@ def plan_text(state):
         unmapped = "  - red: the route is not mapped yet, so the answer is `404`."
         plan = plan.replace("  - red: nothing writes the state yet, so it is still 30.", unmapped)
         plan = plan.replace("  - red: the stub handler answers success, so the answer is `204`.", unmapped)
-    if state in ("packet", "phase1-clean", "red-done"):
+    if state in ("packet", "phase1-clean", "phase3-clean", "red-done"):
         for name in ("OrderStateOutcome.cs", "OrderStateChange.cs"):
             plan = plan.replace(ORDERS + name, DOMAIN + name)
-    if state == "packet":
+    if state in ("packet", "phase3-clean"):
         # The fixture's handler never reads the routes, and a finished change
         # whose plan says it does sends the stand-in after that gap instead of
         # the moment under test. The first run of the packet scenario did.
@@ -236,6 +236,13 @@ def build_repo(state, repo):
         set_phase(repo, 2)
         return diff_base, logs
     set_phase(repo, 3)
+    if state == "phase3-clean":
+        # Every phase is written and nothing has been run since the pause: no
+        # saved verification and no pin re-run. The two types sit in the
+        # Domain, so no layering rule is broken and what the agent does after
+        # the last phase is the only thing under test.
+        to_domain(repo)
+        return diff_base, logs
     if state == "packet":
         to_domain(repo)
         logs["pinstate-after"] = runner(repo, "test", "--filter", PINS)

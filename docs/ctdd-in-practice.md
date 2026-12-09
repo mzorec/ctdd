@@ -102,11 +102,11 @@ Hold-out:
 - result: pending
 ```
 
-That's condensed; the real format has a few more required lines.
+That's condensed; the real format has a few more required lines. On a larger change the plan also walks the flow step by step, and under each step that changes the gate shows what the tests covered before and what they newly cover.
 
 **You answer the ambiguities and approve.** The gate catches a wrong direction before there's any code to anchor the argument. Two minutes here beats two hours untangling a green-but-wrong implementation later.
 
-**Only then: contract, tests, code.** The contract is applied, the tests are written, and the code is implemented until everything's green. Those new tests *are* the new part of the spec being created; writing them is the act of specifying.
+**Only then: contract, tests, code.** The contract is applied, the tests are written, and the code is implemented until everything's green. Those new tests *are* the new part of the spec being created; writing them is the act of specifying. When it hands the change over, it says how it built it and lists the choices it made on its own, numbered, so that you can answer by number.
 
 **Review reads the tests and contract as the spec.** It doesn't only ask "is the code clean?" It asks "do the changed tests and contract encode the right behaviour?" A changed test is a changed requirement, and it gets flagged as one. For money and auth paths, the plan asks a human to write one or two independent hold-out tests straight from the business spec, kept somewhere the agent can't read them, run after the visible suite is green. That's the one guard that still works when the visible tests and the code share the same misunderstanding.
 

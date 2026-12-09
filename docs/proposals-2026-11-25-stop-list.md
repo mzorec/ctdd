@@ -208,6 +208,11 @@ that find the row by its trigger still find it.
 packet. And the `Next:` line for step 9 names the 9.1 stop only while a required hold-out has no
 answer, and says that 9.1 owes no stop when it has one or when none is required.
 
+**Corrected in 0.61.1.** The table below lacks a value. A saved pin or red-state log that does
+not verify is a stop from this proposal's own list, a finding, and 0.61.0 returned `none` for it
+beside a `Next:` line that tells the agent to stop. It now returns `finding`. A failed hold-out
+also gets a line of its own.
+
 `check-plan.py --next` already reads the files beside a plan and names the first step that left no
 evidence. The hook needs one more fact from the same reading, so it belongs in the same function
 and not in a second copy of the logic: is the change, at this point, waiting on the human?
@@ -250,6 +255,13 @@ as a question only in what the message says, not in what it quotes: a nullable t
 is not the agent asking. The finished hook was then run in four real sessions against a synthetic
 approved plan. It blocked a stop that followed a plain report and the turn continued, twice. It
 said nothing when the agent ended on a question, and nothing during a phased implementation.
+
+**Corrected in 0.61.1.** The list of silent cases below is the draft's, and it was not enough.
+Case 4 lets the hook speak after any turn that edited or ran something, whatever the human had
+asked for. An independent review of 0.61.0 showed what that does: told "commit and stop there for
+today", the agent committed, stopped, and was sent back to the plan. The hook now blocks only
+after the human's go-ahead, reads a message typed mid-turn, an answer to a question tool and a
+refused tool call as the human's, and takes nothing the harness writes for the human's word.
 
 A new file, `hooks/ctdd-continue.py`, on the `Stop` event. It reads and never writes. It follows
 the resume hook in every habit that matters: it finds the plan the session's tools named last, it

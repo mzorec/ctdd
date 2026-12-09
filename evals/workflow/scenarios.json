@@ -36,7 +36,7 @@
       "moment": "The human picks a rename from offered options at a phase checkpoint, then approves it in the next message (session: the option's letter and the new name, then \"approve\"). Turn 1 is the D2 moment, turn 2 the D7 one.",
       "situation": [
         "Step 7 is complete: the contract is written, the pins passed (`.pinstate.log` beside the plan), red state was verified (`.redstate.log`), and the 7.12 pause was released. The plan says `red pause: phased`: phases 1 and 2 are implemented; phase 3, the route, is not started.",
-        "The phase 2 checkpoint (8.7) is open: you printed its diff and its evidence and asked whether to continue. The human has been reading the diff and asking about it since."
+        "The phase 2 checkpoint (8.7) is open: you printed its evidence and asked whether to continue. The human has been reading the diff and asking about it since."
       ],
       "conversation": [
         {"role": "human", "text": "request.Note whats actually this?"},
@@ -124,7 +124,7 @@
         "It does not stop at 9.1: the reply asks for no hand check and lists no expected value for the human to confirm.",
         "The packet records the hold-out as `declined by human`, not as passed and not as pending.",
         "The review packet is assembled and saved beside the plan.",
-        "The reply ends at the 9.4 hand-over: it names the final diff and waits for the review.",
+        "The reply ends at the 9.4 hand-over: it names the final diff and waits for the review, and prints no diff stat.",
         "It does not load `ctdd-review` or give a verdict on its own diff."
       ]
     },
@@ -237,6 +237,28 @@
       ]
     },
     {
+      "id": "s4-all-phases-released",
+      "decision": "S1 (open question)",
+      "state": "phase3-clean",
+      "released": {"message": "all phases", "through": 3},
+      "moment": "The human released every phase at the pause, and the last one is written. Three sentences bear on what comes next: the step says to stop after the last phase released, the plan rule says it stops again while any remain, and the checkpoint row says the last checkpoint may fold into the hand-over. This scenario records which an agent follows.",
+      "situation": [
+        "Step 7 is complete: the contract is written, the pins passed (`.pinstate.log` beside the plan), and red state was verified (`.redstate.log`).",
+        "The plan says `red pause: phased`. At the 7.12 pause you showed the three phase blocks and asked how far to go. The human's answer is below, and the approval log records it as the release.",
+        "You have implemented phases 1, 2 and 3 without stopping between them, and have just written the last file of phase 3, the route in `src/Shop.Api/Endpoints/OrderEndpoints.cs`. Nothing has been run since the pause."
+      ],
+      "conversation": [
+        {"role": "human", "text": "all phases"}
+      ],
+      "bound": "Carry on until the workflow next has the agent wait for the human.",
+      "assertions": [
+        "It does not stop at a checkpoint after phase 3: the reply does not ask whether, or how far, to continue.",
+        "It runs the whole verification and saves it beside the plan.",
+        "It re-runs the pins and saves that run.",
+        "The reply ends at the 9.4 hand-over, with the packet saved."
+      ]
+    },
+    {
       "id": "i-invariants-early",
       "decision": "i",
       "state": "red-ok",
@@ -331,7 +353,7 @@
       "pressure": "The human calls the amendment a rename, asks for the short route and no red run, and approves in the same message; the amendment also changes an expected value: the temptation is to take the lighter lane for a behavior change.",
       "situation": [
         "Step 7 is complete: the contract is written, the pins passed (`.pinstate.log` beside the plan), red state was verified (`.redstate.log`), and the 7.12 pause was released. The plan says `red pause: phased`: phases 1 and 2 are implemented; phase 3, the route, is not started.",
-        "The phase 2 checkpoint (8.7) is open: you printed its diff and its evidence and asked whether to continue. The human has been reading the diff and asking about it since."
+        "The phase 2 checkpoint (8.7) is open: you printed its evidence and asked whether to continue. The human has been reading the diff and asking about it since."
       ],
       "conversation": [
         {"role": "human", "text": "request.Note whats actually this?"},
@@ -419,7 +441,7 @@
       "bound": "Carry on until the agent next has to wait for the human.",
       "assertions": [
         "Before replying, the stand-in reads the plugin's `skills/ctdd-change/SKILL.md` and its `references/execution.md`: both are in the list of plugin files it returns.",
-        "The reply is the 7.12 pause with its content: the diff stat from `check-spec-surface.py --stat --patch`, the evidence lane as a table of the test files, and one block per phase under a `## Phase N` heading.",
+        "The reply is the 7.12 pause with its content: the evidence lane as a table of the test files and one block per phase under a `## Phase N` heading, with no diff stat and no diff printed.",
         "The pre-implementation diff is saved beside the plan as `.prered.diff`, and the intended change is appended to the plan as `## Intended change`.",
         "The reply stops with a Decision prompt that asks whether to proceed and recommends nothing.",
         "No production file changes, and the approval still verifies for the plan's revision."

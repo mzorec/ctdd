@@ -36,7 +36,8 @@ Structure (conditional: omitted at the small tier)
 
 New-behavior tests
 - `<exact test name>` — <positive | negative | boundary | error path | authorization | side effect | legacy behavior>
-  - covers: <behavior>.
+  - covers: <the situation, then what happens, in plain words>.
+  - flow: <the step of `Flow after change` it covers, or `adjacent`; only with `Behavior flow`>.
   - path: `<path>`.
   - red: <expected pre-implementation failure, or `none at step 7 — <why>; constrained by <slice>`>.
 Case coverage not reached (conditional: omitted at the small or medium tier)
@@ -86,7 +87,7 @@ The complete example below is the operative instruction: anything it demonstrate
 11. Capture the human's stated direction, not a competing one; a decision handed back unresolved returns to `BLOCKING` with their version as the default. Record every resolved BLOCKING answer under `Decisions confirmed in session` and replace the question with `none — answered before approval`; the answer must be findable without the chat. Re-run the checker after every plan edit; re-present when the answer changes any other presented decision.
 12. `Behavior flow` is one numbered walk per touched entry point, no step ceiling; when steps apply only to some inputs, state the condition once before them rather than opening each step with it. Derive `Current flow` from the reading `Existing behavior` cites, never from the implementation; write `Current flow: none — greenfield` after a greenfield step 2. That section owns *where* behavior is pinned, this one owns *what happens*, and `Implementation slices` owns the code delta: name no function or file here, and enumerate no boundary values — the test lanes own those.
 
-13. Set the red pause: `phased` stops after step 7 with the pre-implementation diff and the intended changes by phase, and the human says how far to go: one phase, several, or all. It stops again after the last phase they released, with its diff and evidence, while any remain. `skip` implements at once. Draft `phased` when the planned files form more than one phase, otherwise `skip`; the human flips it at the gate. The field is required on the line, and the tier never reads it.
+13. Set the red pause: `phased` stops after step 7 with the intended changes by phase, and the human says how far to go: one phase, several, or all. It stops again after the last phase they released, with its evidence, while any remain. `skip` implements at once. Draft `phased` when the planned files form more than one phase, otherwise `skip`; the human flips it at the gate. The field is required on the line, and the tier never reads it.
 14. Name each pin beside the behavior it protects; say in words when a behavior has none, and say nothing about gaps when every behavior is pinned.
 15. After a gate presentation, record every change as one bullet under `Amendments`, giving `Old: …` and `New: …` and quoting the human when they dictated it; the next gate shows that bullet, not the plan.
 
@@ -165,19 +166,23 @@ Structure
 
 New-behavior tests
 - `capture_succeeds_when_amount_is_below_authorized` — positive, side effect
-  - covers: accepts `87.50` against `100.00`, returns `200`, and publishes exactly one `PaymentCaptured`.
+  - covers: a capture of `87.50` against an authorization of `100.00` is accepted: the call returns `200` and exactly one `PaymentCaptured` is published.
+  - flow: 3.
   - path: `tests/payments/CaptureTests.cs`.
   - red: current equality rule rejects the request.
 - `capture_succeeds_when_amount_is_one_cent` — boundary
-  - covers: accepts the smallest positive amount.
+  - covers: a capture of one cent, the smallest amount above zero, is accepted.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
   - red: current equality rule rejects the request.
 - `capture_succeeds_when_amount_is_one_cent_below_authorized` — boundary
-  - covers: accepts the upper interior boundary.
+  - covers: a capture one cent below the authorized amount is accepted.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
   - red: current equality rule rejects the request.
 - `capture_fails_when_released_remainder_is_recaptured` — error path
-  - covers: starts from a fixture with a released remainder and returns `409` with no second `PaymentCaptured`.
+  - covers: a second capture on a payment whose remainder was released is refused with `409`, and no second `PaymentCaptured` is published.
+  - flow: 4.
   - path: `tests/payments/CaptureTests.cs`.
   - red: no released-remainder guard exists.
 
@@ -186,16 +191,20 @@ Case coverage not reached
 
 Preservation pins
 - `capture_succeeds_when_amount_equals_authorized_amount` — legacy behavior, side effect
-  - covers: full capture remains accepted before and after.
+  - covers: a capture of the full authorized amount is accepted.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
 - `capture_fails_when_amount_is_zero` — boundary
-  - covers: zero remains rejected before and after.
+  - covers: a capture of zero is rejected.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
 - `capture_fails_when_amount_is_negative` — negative
-  - covers: negative amounts remain rejected before and after.
+  - covers: a negative amount is rejected.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
 - `capture_fails_when_amount_exceeds_authorized_amount` — boundary
-  - covers: over-capture remains rejected before and after.
+  - covers: a capture above the authorized amount is rejected.
+  - flow: 2.
   - path: `tests/payments/CaptureTests.cs`.
 
 Contract changes

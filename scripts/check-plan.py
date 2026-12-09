@@ -9,6 +9,8 @@ Usage:
     echo "$CI_MERGE_REQUEST_DESCRIPTION" | python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" - --from-description --diff surface.txt
     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" plan.md --gate
     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" plan.md --next
+    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" plan.md --as-built
+    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" plan.md --cases
 
 --next says where a change stands, from the files alone: the plan, its
 approval log and the evidence steps 7 and 8 save beside it, each judged by the
@@ -21,11 +23,33 @@ pick a change up where it is. Exit 0 = a next step is named, or the change is
 done; 1 = the plan fails its checks or was amended since approval; 2 = it
 cannot run.
 
+--as-built prints the block to fill in after a phase and at the hand-over:
+`How I built it`, one bullet per area, then `Judgment calls to review`, the
+choices the plan left open, each with the other way and what follows from it.
+The calls are numbered on from the last block, so the human can answer by
+number. The blocks are kept in `<name>.as-built.md` beside the plan, which
+the agent writes: this mode reads that file for the next number and writes
+nothing. Exit 0 = the block is printed; 2 = it cannot run, which includes a
+file of blocks that is there and cannot be read.
+
+--cases lists what every test of the plan covers, read from its `covers:`
+and `flow:` lines: each step of `Flow after change` with what its tests
+covered before and what they newly cover, then the tests on the unchanged
+adjacent paths and the tests named for no step. Where the tests name no
+step, or the plan has no flow, the cases are listed together. The gate
+prints the same under the steps that change and counts the pins of the
+rest. It reads
+the plan and writes nothing. Exit 0 = the cases are printed; 2 = it cannot
+run.
+
 --gate emits the step 6.1 gate presentation from the plan file, after every
 check has passed and never for a plan that fails one: the path and derived
 tier, the decision summary verbatim, the categorical line, then `Hold-out`,
 `Behavior flow`, `Known gaps`, `Assumptions`, `Uncovered or ambiguous` and the
-altitude table, each in full and read from the approved region. It exists
+altitude table, each in full and read from the approved region; where the
+tests name the steps of `Flow after change`, that part prints with the cases
+under each step that changes, and otherwise the cases are listed together
+before `Tests by file:`. It exists
 because the alternative is the agent retyping them, and in one real session it
 did that at eleven consecutive gates and compressed every one — a seven-step
 flow became a prose arrow, the hold-out's nine fields became a sentence. Copy
@@ -1123,14 +1147,16 @@ def _gate_visible(text):
 
 
 # ------------------------------------------------------------- test detail
-_SUB = re.compile(r"^\s+[-*]\s+[`*_]*(covers|path|red|needs)[`*_]*\s*:\s*(.*?)\s*$", re.I)
+_SUB = re.compile(r"^\s+[-*]\s+[`*_]*(covers|flow|path|red|needs)[`*_]*\s*:\s*(.*?)\s*$",
+                  re.I)
 _ANY_SUB = re.compile(r"^\s+[-*]\s")
 _CONSTRAINED = re.compile(r"constrained\s+by\b", re.I)
 
 
 def lane_detail(text, lane):
-    """{test name: {"covers": …, "path": …, "red": …, "needs": …}} for one
-    evidence lane, in order, a wrapped field joined to its first line."""
+    """{test name: {"covers": …, "flow": …, "path": …, "red": …, "needs": …}}
+    for one evidence lane, in order, a wrapped field joined to its first
+    line. Each value is as the plan writes it; `flow_value` reads a `flow:`."""
     out, name, field = {}, None, None
     for line in _lane_block(text, lane):
         if not line.strip():
@@ -1181,6 +1207,291 @@ def tests_by_file(text):
             bits.append(f"{count['pin']} pin" + ("" if count["pin"] == 1 else "s"))
         out.append(f"  {' + '.join(bits)} — {path}")
     return out
+
+
+# --------------------------------------------------------------- the cases
+# A reviewer who knows the domain reads the gate to decide whether a case is
+# missing, and the gate printed the flow and, apart from it, how many tests
+# each file holds. From 0.63.0 each test names the step of `Flow after
+# change` it covers (`- flow: 3.`, or `- flow: adjacent.` for the unchanged
+# adjacent paths) and says in plain words what it covers (`- covers:`), and
+# the gate prints the flow with the cases under each step that changes. The
+# delta block after an amendment compares what it compared before.
+CASES_HEAD = "Flow after change, with what the tests cover at each step"
+CASES_FLAT = "What the tests cover"
+CASES_NO_STEP = "Named for no step of the flow:"
+CASES_NOTHING_NEW = "Newly covered: nothing. No new test names this step."
+CASES_UNNAMED = ("No test in this plan names a step of the flow, so the cases are listed "
+                 "together.")
+# A `flow:` line names a step by its number. A flow whose numbers start again,
+# or that has a second `Flow after change`, holds two steps a number could
+# mean, and a case placed by it could be shown under a step it does not cover.
+CASES_WALKS = "The flow has more than one numbered walk, so the cases are listed together."
+CASES_UNNUMBERED = ("The flow after the change has no numbered step, so the cases are listed "
+                    "together.")
+CASES_NO_TEST = "No test in this plan names this step."
+# A step is an unindented numbered line, with the indented lines under it.
+_STEP = re.compile(r"^(\d+)\.\s")
+# Its mark is the word that opens the bracket after the number: existing
+# plans write `(unchanged from 3)` or `(unchanged, <why>)` as well as
+# `(unchanged)`, and the same for `removed`. A longer word is not the mark.
+_STEP_MARK = re.compile(r"^\d+\.\s+\((unchanged|removed)\b", re.I)
+
+
+def flow_value(raw):
+    """A `flow:` value as it is compared and named: without a trailing
+    period and without the backticks or emphasis around it. The comparison
+    ignores letter case."""
+    value, was = (raw or "").strip(), None
+    while value != was:
+        was = value
+        value = value.strip("`*_ \t")
+        if value.endswith("."):
+            value = value[:-1]
+    return value
+
+
+def plan_cases(text):
+    """[(lane, name, covers, flow value)] for every test the plan names, the
+    new-behavior lane first."""
+    out = []
+    for lane in ("new-behavior", "preservation"):
+        for name, said in lane_detail(text, lane).items():
+            out.append((lane, name, (said.get("covers") or "").strip(),
+                        flow_value(said.get("flow"))))
+    return out
+
+
+def _case(case):
+    _lane, name, covers, _flow = case
+    if covers:
+        return "   - " + covers[:1].upper() + covers[1:]
+    return f"   - `{name}` (no `covers:` line)"
+
+
+def _groups(cases, nothing):
+    """What the pins cover and what the new tests cover. An empty group is
+    left out; with `nothing`, an empty new group says so instead."""
+    before = [c for c in cases if c[0] == "preservation"]
+    new = [c for c in cases if c[0] == "new-behavior"]
+    out = []
+    if before:
+        out += ["   Covered before:"] + [_case(c) for c in before]
+    if new:
+        out += ["   Newly covered:"] + [_case(c) for c in new]
+    elif nothing:
+        out.append("   " + CASES_NOTHING_NEW)
+    return out
+
+
+def _adjacent_heading(line):
+    return line.strip(" #*_`:").lower().startswith("unchanged adjacent")
+
+
+def read_flow(text):
+    """`Behavior flow` as the cases are placed in it, or None when the plan
+    has none: the section's lines, where its first `Flow after change` starts
+    and ends, what that part holds in order, and how many `Flow after change`
+    headings the section has. What it holds is steps, each with the indented
+    lines under it, and the lines between them, which print where they are."""
+    lines, bounds = _section_bounds(_untailed(text))
+    if "behavior flow" not in bounds:
+        return None
+    section = lines[slice(*bounds["behavior flow"])]
+    after = re.compile(dict(REQUIRED)["flow after change"], re.I)
+    current = re.compile(dict(REQUIRED)["current flow"], re.I)
+    heads = [i for i, line in enumerate(section) if after.match(line)]
+    flow = {"lines": section, "start": None, "end": None, "items": [], "walks": len(heads)}
+    if not heads:
+        return flow
+    # A second `Flow after change` needs no end here: `cases_view` lists the
+    # cases together for a section with two.
+    start = heads[0]
+    end = next((i for i in range(start + 1, len(section))
+                if current.match(section[i]) or _adjacent_heading(section[i])),
+               len(section))
+    items = []
+    for line in section[start + 1:end]:
+        if not line.strip():
+            continue
+        step = _STEP.match(line)
+        if step:
+            mark = _STEP_MARK.match(line)
+            items.append({"step": step.group(1), "mark": mark.group(1).lower() if mark else "",
+                          "lines": [line.rstrip()]})
+        elif line[:1].isspace() and items:
+            items[-1]["lines"].append(line.rstrip())
+        else:
+            items.append({"step": None, "mark": "", "lines": [line.rstrip()]})
+    flow.update(start=start, end=end, items=items)
+    return flow
+
+
+def cases_view(text):
+    """(how, what, cases): ("flow", the flow) when the cases are placed under
+    the steps, ("flat", the line that leads the list, or None) when they are
+    listed together, (None, None) when the plan names no test."""
+    cases = plan_cases(text)
+    if not cases:
+        return None, None, cases
+    flow = read_flow(text)
+    if flow is None:
+        return "flat", None, cases
+    steps = [item["step"] for item in flow["items"] if item["step"]]
+    if not any(c[3] for c in cases):
+        return "flat", CASES_UNNAMED, cases
+    if not steps:
+        return "flat", CASES_UNNUMBERED, cases
+    if flow["walks"] > 1 or len(set(steps)) != len(steps):
+        return "flat", CASES_WALKS, cases
+    return "flow", flow, cases
+
+
+def place_cases(cases, flow):
+    """({step: [case]}, [case on the adjacent paths], [(case, why it is on
+    no step)]) for a flow whose step numbers each name one step."""
+    steps = {item["step"]: item for item in flow["items"] if item["step"]}
+    placed, adjacent, loose = {n: [] for n in steps}, [], []
+    for case in cases:
+        value = case[3]
+        if not value:
+            loose.append((case, "(no `flow:` line)"))
+        elif value.lower() == "adjacent":
+            adjacent.append(case)
+        elif value not in steps:
+            loose.append((case, f"(names `{value}`, which is no step of the flow)"))
+        elif steps[value]["mark"] == "removed":
+            loose.append((case, f"(names step {value}, which the change removes)"))
+        else:
+            placed[value].append(case)
+    return placed, adjacent, loose
+
+
+def _trimmed(lines):
+    """`lines` without the empty lines at their end."""
+    out = list(lines)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _paragraph(out, lines):
+    """`out`, one empty line, then `lines`."""
+    out = _trimmed(out)
+    return out + ([""] if out else []) + list(lines)
+
+
+def _new(cases):
+    """The cases of new tests. A new test must fail before the change, so one
+    that names a step marked unchanged, or the adjacent paths, says that
+    something changes there after all: the gate lists it and counts only pins."""
+    return [c for c in cases if c[0] == "new-behavior"]
+
+
+def _step_lines(flow, placed, every):
+    """The heading and the steps of `Flow after change` with their cases,
+    and [(step, how many pins name it)] for each step marked unchanged that
+    no new test names, which only `every` prints. No new test is expected
+    under a step marked unchanged, so only a step that changes says that no
+    new test names it."""
+    out, quiet = [CASES_HEAD, ""], []
+    for item in flow["items"]:
+        if item["step"] is None:
+            out += item["lines"]
+        elif item["mark"] == "removed":
+            out += item["lines"] + [""]
+        elif item["mark"] == "unchanged" and not every and not _new(placed[item["step"]]):
+            quiet.append((item["step"], len(placed[item["step"]])))
+        elif item["mark"] == "unchanged":
+            out += (item["lines"] + (_groups(placed[item["step"]], nothing=False)
+                                     or ["   " + CASES_NO_TEST]) + [""])
+        else:
+            out += item["lines"] + _groups(placed[item["step"]], nothing=True) + [""]
+    return out, quiet
+
+
+def _quiet_line(quiet):
+    numbers = [n for n, _count in quiet]
+    said = (f"Steps {', '.join(numbers)} do not change." if len(numbers) > 1
+            else f"Step {numbers[0]} does not change.")
+    held = [f"step {n} by {c} test{'' if c == 1 else 's'}" for n, c in quiet if c]
+    bare = [n for n, c in quiet if not c]
+    if held:
+        said += " Covered: " + "; ".join(held) + "."
+    if bare:
+        said += " No test in this plan names step " + " or ".join(bare) + "."
+    return said
+
+
+def _no_step_lines(loose):
+    return [CASES_NO_STEP] + [f"{_case(case)} {why}" for case, why in loose]
+
+
+def _more_line(count, plan_path):
+    where = plan_path if plan_path and plan_path != "-" else "<plan-path>"
+    if count == 1:
+        return (f"1 more case covers a step or path that does not change: "
+                f"`check-plan.py {where} --cases` lists it.")
+    return (f"{count} more cases cover steps and paths that do not change: "
+            f"`check-plan.py {where} --cases` lists them.")
+
+
+def gate_flow_lines(cases, flow, plan_path):
+    """`Behavior flow` as the gate prints it when the tests name its steps:
+    `Current flow` and the adjacent paths as the plan has them, and in place
+    of `Flow after change` each step that changes with its cases. The pins
+    of the steps marked unchanged and of the adjacent paths are counted, and
+    the count says where they are listed; a new test named there is listed."""
+    placed, adjacent, loose = place_cases(cases, flow)
+    section = flow["lines"]
+    steps, quiet = _step_lines(flow, placed, every=False)
+    out = _paragraph(section[:flow["start"]], steps)
+    after = [_quiet_line(quiet)] if quiet else []
+    tail = _trimmed(section[flow["end"]:])
+    while tail and not tail[0].strip():
+        tail.pop(0)
+    if tail:
+        after = _paragraph(after, tail)
+    if adjacent:
+        k = len(adjacent)
+        after.append(f"Beside the flow, {k} test{'' if k == 1 else 's'} "
+                     f"cover{'s' if k == 1 else ''} the unchanged adjacent paths.")
+        if _new(adjacent):
+            after += ["   Newly covered:"] + [_case(c) for c in _new(adjacent)]
+    if after:
+        out = _paragraph(out, after)
+    if loose:
+        out = _paragraph(out, _no_step_lines(loose))
+    counted = sum(count for _n, count in quiet) + len(adjacent) - len(_new(adjacent))
+    if counted:
+        out = _paragraph(out, [_more_line(counted, plan_path)])
+    return _trimmed(out)
+
+
+def flat_cases_lines(cases, lead):
+    """The cases listed together, under the line that says why when there is one."""
+    return ([lead] if lead else []) + [CASES_FLAT] + _groups(cases, nothing=False)
+
+
+def cases_lines(plan_file, text):
+    """What `--cases` prints: every case of the plan. Each step of `Flow
+    after change` with both groups, then the cases on the adjacent paths and
+    the tests named for no step; or the cases listed together, as the gate
+    lists them."""
+    view, found, cases = cases_view(text)
+    if view is None:
+        return [f"check-plan: cases. {plan_file} names no test, so there is no case to list."]
+    out = [f"check-plan: cases. What the tests in {plan_file} cover.", ""]
+    if view == "flat":
+        return out + flat_cases_lines(cases, found)
+    placed, adjacent, loose = place_cases(cases, found)
+    out += _step_lines(found, placed, every=True)[0]
+    if adjacent:
+        out = _paragraph(out, ["Beside the flow, on the unchanged adjacent paths:"]
+                         + _groups(adjacent, nothing=False))
+    if loose:
+        out = _paragraph(out, _no_step_lines(loose))
+    return _trimmed(out)
 
 
 def _expectation_text(text):
@@ -1474,7 +1785,7 @@ def record_dirty(plan_file):
     _spit(_sidecar(plan_file, ".gate-dirty.txt"), chr(10).join(sorted(names)) + chr(10))
 
 
-def gate_presentation(text, plan_src, tier, required_names, altitude):
+def gate_presentation(text, plan_src, tier, required_names, altitude, plan_file=None):
     """Every gate-visible section, from the plan file, in the row's order.
 
     Written because the alternative is the agent retyping them from memory, and
@@ -1483,15 +1794,22 @@ def gate_presentation(text, plan_src, tier, required_names, altitude):
     hold-out's nine fields became a sentence. The human approved eleven changes
     on sections they had not seen. Nothing checked it, because what reaches the
     terminal was the one step of this workflow left on the agent's honour.
+
+    Where the tests name the steps of `Flow after change`, that part prints
+    with the cases under each step that changes; otherwise the cases are
+    listed together just before `Tests by file:`.
     """
     visible = _gate_visible(text)
+    view, found, cases = cases_view(text)
     out = [f"Plan: {plan_src} ({tier})", ""]
     if visible[_SUMMARY]:
         out += ["Decision summary, verbatim:", "", visible[_SUMMARY], ""]
     if visible[_RISK_LINE]:
         out += [visible[_RISK_LINE], ""]
     for key, label in _GATE_SECTIONS:
-        if label in visible:
+        if label in visible and key == "behavior flow" and view == "flow":
+            out += gate_flow_lines(cases, found, plan_file or plan_src) + [""]
+        elif label in visible:
             out += [visible[label], ""]
         elif key in required_names:
             # Unreachable through the workflow, since the same run fails on a
@@ -1499,6 +1817,8 @@ def gate_presentation(text, plan_src, tier, required_names, altitude):
             # than skipped so that a future tier change cannot turn a hole into
             # silence.
             out += [f"{label}: MISSING from the plan file.", ""]
+    if view == "flat":
+        out += flat_cases_lines(cases, found) + [""]
     by_file = tests_by_file(text)
     if by_file:
         out += ["Tests by file:"] + by_file + [""]
@@ -1650,26 +1970,39 @@ _PHASE_RELEASE = re.compile(r"(?im)^[ \t]*phase\s+(\d+)\s+released\s+by\s*:")
 #   pause     the red pause is not `skip` and its release is not recorded
 #   phase     `phased`, the pause released, verification not saved: the files
 #             cannot tell a finished phase from the middle of one
+#   finding   a saved pin or red-state log does not verify: a pin that fails
+#             before the change, a new test that passes before any code, a
+#             pin the change broke. The step says to stop and report it.
 #   hold-out  everything through the pins is saved, and a required hold-out
-#             still waits for its result
+#             still waits for its result, or failed
 #   done      the packet is saved, which is the hand-over
 #   none      anything else
-STOPS = ("gate", "pause", "phase", "hold-out", "done", "none")
+# 0.61.0 had no `finding`: a log that did not verify read as `none`, beside a
+# `Next:` line telling the agent to stop, and the hook would have sent an
+# agent on past a broken pin. An independent review found it the same day.
+STOPS = ("gate", "pause", "finding", "phase", "hold-out", "done", "none")
 _HOLDOUT_RESULT = re.compile(r"(?mi)^\s*[-*]?\s*result\s*:\s*(.+?)\s*$")
 # What 9.1 no longer waits for: a result the human or the runner already gave.
 _HOLDOUT_ANSWERED = ("passed", "declined by human", "not run")
+
+
+def _holdout_result(text):
+    """A required hold-out's `result:` as written, in lower case: `pending`
+    when the plan requires one and records nothing, and empty when it
+    requires none."""
+    if not _holdout_required(text):
+        return ""
+    block = holdout_block(_untailed(text))
+    found = _HOLDOUT_RESULT.search(block.group(0)) if block else None
+    return found.group(1).lower() if found else "pending"
 
 
 def holdout_owed(text):
     """True while a required hold-out still waits at step 9.1: its `result:`
     is `pending`, absent, or `failed`, which blocks. A pass, a decline and a
     `NOT RUN` are answers, and after one of them 9.1 owes no stop."""
-    if not _holdout_required(text):
-        return False
-    block = holdout_block(_untailed(text))
-    found = _HOLDOUT_RESULT.search(block.group(0)) if block else None
-    value = found.group(1).lower() if found else ""
-    return not value.startswith(_HOLDOUT_ANSWERED)
+    value = _holdout_result(text)
+    return bool(value) and not value.startswith(_HOLDOUT_ANSWERED)
 
 
 def next_step(plan_file):
@@ -1781,6 +2114,8 @@ def next_step(plan_file):
         result["stop"] = "gate"
     elif label in ("pre-red diff", "Intended change", "release recorded"):
         result["stop"] = "pause"
+    elif label in ("pins before", "red state", "pins after") and note == "unverified":
+        result["stop"] = "finding"
     elif label == "verification" and pause == "phased":
         result["stop"] = "phase"
     elif label == "packet" and waits:
@@ -1849,7 +2184,11 @@ def next_step(plan_file):
     else:
         packet = ("the review packet (9.3, read `references/execution.md`), saved as "
                   f"{name}.packet.md, and the 9.4 handover.")
-        if waits:
+        if _holdout_result(text).startswith("failed"):
+            nxt = ("9: the hold-out is recorded as failed, which blocks the packet. Stop "
+                   "and tell the human: step 9 goes no further until they decide what "
+                   "follows.")
+        elif waits:
             nxt = "9: stop at 9.1 for the hold-out result; then " + packet
         else:
             nxt = ("9: " + packet + " 9.1 owes no stop: the plan requires no hold-out, "
@@ -1872,6 +2211,199 @@ def next_lines(result):
             cell += f" ({note})"
         cells.append(cell)
     return ["Evidence: " + " · ".join(cells), "Next: " + result["next"]]
+
+
+# --------------------------------------------------------------- --as-built
+# What was built, said to the human where they stop to read: after a phase and
+# at the hand-over (finding #62). The block is the one the owner found
+# informative when a session reported a merge that way: how it was done, by
+# area, then the judgment calls to review, numbered.
+#
+# It is printed here and written nowhere in the skill. As skill text with a
+# worked example it cost four times the room the route had, and here it is
+# read once per stop, at the moment it is filled in. The blocks go in a file of
+# their own and never in the plan: the digest, the gate and two other scripts
+# read a plan to its end, and the text the human approved stays as it was.
+AS_BUILT_SUFFIX = ".as-built.md"
+AS_BUILT_HOW = "How I built it"
+AS_BUILT_CALLS = "Judgment calls to review"
+AS_BUILT_NONE = "none: nothing new to review"
+# A call's number opens its line: behind any marks (an indent, a quote mark,
+# a bullet, a heading mark, bold, a strike) and at most one word such as
+# `(refused)`, and closed by `.`, `)`, `:`, `]` or `|`. Three digits at most:
+# a sentence that opens with a year is not a call.
+_AS_BUILT_CALL = re.compile(
+    r"^(?:[^\w\n]|_)*(?:[^\W\d_]+(?:[^\w\n]|_)+)?(\d{1,3})(?:[^\w\n]|_)*?[.):\]|]")
+# A block is headed at the level the printed block uses, and at no other.
+_AS_BUILT_BLOCK = re.compile(r"(?m)^###(?!#)[ \t]+(\S(?:.*\S)?)[ \t]*$")
+
+
+def as_built_held(path):
+    """What the file of blocks holds: empty when there is no file, None when
+    there is one and it cannot be read (a folder, a locked file, UTF-16).
+    Read as empty, a file that is there would be answered with `Write the
+    block below`, numbered from 1, over the blocks it holds."""
+    if not os.path.lexists(path):
+        return ""
+    held = _slurp(path)
+    if held is None or chr(0) in held:
+        return None
+    return held.lstrip(chr(0xFEFF))
+
+
+def _as_built_label(line):
+    """Which of the block's two labels a line is, written plainly, in bold,
+    as a heading or with a colon; None for any other line."""
+    bare = line.strip(" \t#*_:")
+    return bare if bare in (AS_BUILT_HOW, AS_BUILT_CALLS) else None
+
+
+def as_built_calls(held):
+    """The number the next call follows, as far as a script can read it: the
+    highest number that opens a line of the blocks, and never less than the
+    number of such lines. A how list that a calls label closes is left out,
+    and so are the blocks' headings and the two labels; every other line is
+    read.
+
+    That number is what the human answers by, so the reading errs toward
+    skipping one and away from giving one twice, and what it prints is a
+    default the agent is told to check against the file. Four readings came
+    before this one, and each failed under a cold read. Counting on from 1
+    stopped at the first missing number and handed out numbers in use.
+    Reading only a plain `5.` missed the highest call whenever a person had
+    marked it. Reading every line took a bullet opening `409:` for a call,
+    and the next one was 410. Reading only under a label it recognised left a
+    block unread whenever its label was spelt a little differently, and the
+    number repeated. So the marks are read widely, the one thing left out is
+    a how list a known label closes, and anything else that looks like a
+    number costs one."""
+    numbers, how = [], None
+
+    def read(line):
+        found = _AS_BUILT_CALL.match(line)
+        if found:
+            numbers.append(int(found.group(1)))
+
+    for line in held.split(chr(10)):
+        label = _as_built_label(line)
+        if label == AS_BUILT_CALLS:
+            how = None                      # the how list is closed: left out
+        elif label == AS_BUILT_HOW or _AS_BUILT_BLOCK.match(line):
+            for kept in how or []:          # a how list no label closed is read
+                read(kept)
+            how = [] if label == AS_BUILT_HOW else None
+        elif how is not None:
+            how.append(line)
+        else:
+            read(line)
+    for kept in how or []:
+        read(kept)
+    return max(numbers + [len(numbers)])
+
+
+def as_built_lines(plan_file, text, held):
+    """What `--as-built` prints: what the file beside the plan holds, the
+    block to fill in with the number its first call takes, and what belongs
+    in it. `held` is that file's text, empty when there is none."""
+    path = _sidecar(plan_file, AS_BUILT_SUFFIX)
+    # An agent that writes the two labels as headings has not written blocks.
+    blocks = [title for title in (m.group(1) for m in _AS_BUILT_BLOCK.finditer(held))
+              if title.strip("*_ ") not in (AS_BUILT_HOW, AS_BUILT_CALLS)]
+    first = as_built_calls(held) + 1
+    said = _RED_PAUSE.search(categorical_line(text))
+    if said and said.group(1).lower() == "phased":
+        # A checkpoint also prints the block of the phase being continued to,
+        # and one real checkpoint printed the wrong phase's.
+        head = ("### <Phase N, the one just finished, or Phases N to M: the label its phase "
+                "block carried. When this block is not a phase, what it covers, in a few "
+                "words>")
+    elif held.strip():
+        head = "### <What this block covers, in a few words>"
+    else:
+        head = "### Whole change"
+    if held.strip():
+        holds = (f"{len(blocks)} block" + ("" if len(blocks) == 1 else "s")
+                 + (f" ({'; '.join(blocks)})" if blocks else ""))
+        # The number is a default, and the script says how far it read the
+        # calls as running: the agent can see the file. Not "the highest call
+        # is 5", because the count can come from the number of numbered
+        # lines. "Highest", not "last": a last block numbered from 1 again
+        # ends on a number in use.
+        read = (f"this script reads the calls in the file as running to {first - 1}"
+                if first > 1 else "this script reads no call in the file")
+        out = [f"check-plan: as built. {path} holds {holds}.", "",
+               f"Append the block below to {path}, filled in, and print the same block once "
+               f"in your reply. Number its calls on from {first}: {read}. If the file's "
+               "highest call says otherwise, start at the number after it; a refused or "
+               "struck-through call keeps its number. Every call of a change has a number of "
+               "its own, and the human answers by number. Leave the earlier blocks as they "
+               "are. If nothing was built since the last block, add nothing.",
+               ""]
+    else:
+        out = ["check-plan: as built. Nothing is written for this change yet.", "",
+               f"Write the block below to {path}, filled in, and print the same block once "
+               "in your reply. It is no part of the plan: the plan stays as the human "
+               "approved it.", ""]
+    # A plan whose pause was not skipped carries one sentence per file under
+    # `## Intended change`, which the human has read. A plan that skipped the
+    # pause was never shown how it would be built, and its owner learned it
+    # from a commit message.
+    if _INTENDED_CHANGE.search(text):
+        bullet = ("- <An area, a file or a group of files>: <as its rows said, what the rows "
+                  "did not say, or that it departs from them>. <The one consequence worth "
+                  "knowing.>")
+        how = ("The plan's `## Intended change` already says, row by row, what was to "
+               "change, and the human has read it: where an area landed as its rows said, "
+               "say so in a few words, and spend the bullet on what the rows did not say. "
+               "Where it did not land as they said, say so: the rule on departures below "
+               "says where it is listed.")
+        instance = ("- `CaptureService`: as its rows said. A captured payment keeps the "
+                    "record of its released remainder for good: nothing clears it.")
+    else:
+        bullet = ("- <An area, a file or a group of files>: <how it now does what the plan "
+                  "asked, in plain words>. <The one consequence worth knowing.>")
+        how = ("Say how the code now does what the plan asked, and what follows for "
+               "whoever uses it: the human approved the behavior and has not been shown "
+               "how it was built.")
+        instance = ("- `CaptureService`: a captured payment records that its remainder was "
+                    "released, and a later capture is refused from that record, before its "
+                    "amount is looked at.")
+    # Each label is followed by an empty line: a numbered list may follow a
+    # line of text directly only when it starts at 1, and a later block's
+    # calls start at 4.
+    return out + [
+        head, "",
+        AS_BUILT_HOW, "",
+        bullet, "",
+        AS_BUILT_CALLS, "",
+        f"{first}. <What you chose where the plan left the choice to you.> <The other way.> "
+        "<What follows from it.>", "",
+        "What belongs in the block:",
+        "- One bullet per area the work touched since the last block, not one per file. "
+        + how + " Do not list the edits: the human reads the diff in their own tool.",
+        "- A call is a choice the plan did not make and that could have gone another way: a "
+        "name, where a piece of logic sits, one shape picked over another, something added "
+        "or left out, something no test would notice if it were otherwise. If you cannot "
+        "say the other way, it is not a call.",
+        # The packet is printed at the hand-over only. At a checkpoint a phase
+        # that landed another way would have been released on `none`.
+        "- A departure from the plan is a call too: open it with `Departs from the plan:` "
+        "and say what the plan said. Leave it out where an earlier block, or the packet's "
+        "`Deviations` printed just above this block, already carries it. Outside the "
+        "approved scope it is step 8.6, not a call.",
+        "- A call that the plan or an earlier block already put to the human is not listed "
+        "again. When the human refused an earlier call, leave the earlier block as it is "
+        "and say what replaced it, naming that call's number: in a bullet where they told "
+        "you what to do, as a new call where you chose again.",
+        "- Leave out housekeeping, such as line endings and reruns, and praise of the work.",
+        f"- When there is nothing to list, write `{AS_BUILT_NONE}` under "
+        f"`{AS_BUILT_CALLS}`: the label is never left out.", "",
+        "For instance, after a capture rule in a payments service:",
+        instance,
+        f"{first}. The released remainder is a field on the payment, not a row of its own. "
+        "The other way keeps a history of releases. Nothing asks for one, and it would need "
+        "a table of its own.",
+    ]
 
 
 def main(argv=None):
@@ -1906,6 +2438,59 @@ def main(argv=None):
         for line in next_lines(result):
             print(line)
         return result["code"]
+
+    # --as-built: the block that says how a phase, or the change, was built.
+    if "--as-built" in args:
+        rest = [a for a in args if a != "--as-built"]
+        if len(rest) != 1 or rest[0].startswith("-"):
+            print("check-plan: --as-built takes the plan's path and nothing else: "
+                  "`check-plan.py <plan-path> --as-built`. It reads the plan and the file "
+                  "of blocks beside it, and writes neither.")
+            return 2
+        if rest[0].endswith(AS_BUILT_SUFFIX):
+            print(f"check-plan: --as-built takes the plan, and {rest[0]} is the file of "
+                  f"blocks beside one. Pass the plan: "
+                  f"`{rest[0][:-len(AS_BUILT_SUFFIX)]}.md`.")
+            return 2
+        raw = _slurp(rest[0])
+        if raw is None:
+            print(f"check-plan: --as-built cannot read {rest[0]}.")
+            return 2
+        text = strip_fences(raw)
+        if TRIVIAL.search(text):
+            print("check-plan: --as-built has nothing to ask of a trivial-risk declaration: "
+                  "its diff existed before the session, and no plan left a choice open.")
+            return 2
+        blocks = _sidecar(rest[0], AS_BUILT_SUFFIX)
+        held = as_built_held(blocks)
+        if held is None:
+            print(f"check-plan: --as-built cannot read {blocks}, and will not number "
+                  "a block over what it holds. It has to be a file of UTF-8 text: save "
+                  "it as one and run this again.")
+            return 2
+        for line in as_built_lines(rest[0], text, held):
+            print(line)
+        return 0
+
+    # --cases: every case the plan's tests cover, step by step of the flow.
+    if "--cases" in args:
+        rest = [a for a in args if a != "--cases"]
+        if len(rest) != 1 or rest[0].startswith("-"):
+            print("check-plan: --cases takes the plan's path and nothing else: "
+                  "`check-plan.py <plan-path> --cases`. It reads the plan and writes nothing.")
+            return 2
+        raw = _slurp(rest[0])
+        if raw is None:
+            print(f"check-plan: --cases cannot read {rest[0]}.")
+            return 2
+        text = strip_fences(raw)
+        if TRIVIAL.search(text):
+            print("check-plan: --cases has nothing to list for a trivial-risk declaration: "
+                  "it names no test.")
+            return 2
+        for line in cases_lines(rest[0], text):
+            print(line)
+        return 0
 
     # --gate: emit the step 6.1 presentation instead of describing it in prose.
     gate = "--gate" in args
@@ -2866,7 +3451,7 @@ def main(argv=None):
                 base_text, text, plan_src, tier, base_rev, bool(approved_rev), altitude_lines)
         else:
             lines = gate_presentation(text, plan_src, tier,
-                                      {n for n, _ in required}, altitude_lines)
+                                      {n for n, _ in required}, altitude_lines, plan_file)
         for line in lines:
             print(line)
         # Inside the block deliberately: a token printed outside it could be

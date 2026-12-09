@@ -411,6 +411,20 @@ class ResumeNoteTests(unittest.TestCase):
             "Read", file_path="docs/plans/orders.gate-shown.md"))
         self.assertIn("for docs/plans/orders.md.", self.note(self.p.hook(t)))
 
+    def test_the_file_saying_what_was_built_is_not_a_plan(self):
+        """`<name>.as-built.md` ends in `.md`, sits beside the plan and is the
+        last file a change writes before a checkpoint or the hand-over."""
+        self.p.plan("orders", "red")
+        self.p.put("orders.as-built.md", "### Whole change" + NL)
+        t = self.p.transcript(skill_call(), tool_call(
+            "Write", file_path="docs/plans/orders.as-built.md", content="### Whole change"))
+        self.assertIn("for docs/plans/orders.md.", self.note(self.p.hook(t)))
+        # The ending is the script's to name. Renamed there and not here, the
+        # note would take the file for a plan again.
+        hook = _load("ctdd_resume_for_endings", HOOK)
+        script = _load("check_plan_for_endings", CHECK_PLAN)
+        self.assertIn(script.AS_BUILT_SUFFIX, hook.NOT_PLANS)
+
     def test_the_plan_folder_the_settings_name_is_the_one_read(self):
         p = Project(self, plan_dir="plans")
         (p.root / ".ctdd.json").write_text('{"planDir": "plans"}', encoding="utf-8")

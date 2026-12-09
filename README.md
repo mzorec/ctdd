@@ -12,9 +12,11 @@ You ask for a change in plain language:
 
 > "Add partial capture to the payments service, allow capturing less than the authorized amount."
 
-Instead of writing code straight away, the agent stops and hands you a plan. The plan leads with the one thing that isn't routine about this change (what surprised it, or what it refuses to guess at) and then lists what it found: the existing behaviour (cited to real files and test names), the tests it intends to write, the contract change with backward-compatibility flagged, and any questions only you can answer. You read it, resolve the questions, and approve.
+Instead of writing code straight away, the agent stops and hands you a plan. The plan leads with the one thing that isn't routine about this change (what surprised it, or what it refuses to guess at) and then lists what it found: the existing behaviour (cited to real files and test names), the tests it intends to write, the contract change with backward-compatibility flagged, and any questions only you can answer. On a change that alters a flow, each step that changes is followed by what the tests already covered there and what the new ones add, in plain words, so that you can see what is missing. You read it, resolve the questions, and approve.
 
 Only then does it write the tests, apply the contract change, and implement until both are green. It finishes by showing you the tests and the contract diff and asking you to review *those* as the spec for the change, because under CTDD, that is the spec.
+
+When it stops after a phase of a larger plan, and again when it hands the change over, it also tells you how it built it: one bullet per area, then the judgment calls it took where the plan left the choice open, each with the other way and what follows from it. The calls are numbered across the whole change, so you can answer "3 is wrong". The blocks are kept beside the plan as `<name>.as-built.md`.
 
 That pause before coding is the **first** guard, not the only one: it catches a wrong *direction* while the misunderstanding is still a sentence in a plan rather than something already in the code. It cannot catch a wrong *encoding* — a plan whose test names are right while the assertion bodies underneath encode the wrong rule — because at plan time those bodies do not exist yet. Reviewing the tests as the spec, and the hold-out, are what cover that half.
 
@@ -193,13 +195,19 @@ What was checked and what was not: the hook was run by Claude Code itself after 
 
 A change made with ctdd stops for the human at a short list of moments: the gate, the red pause and the checkpoints of a phased plan, an amendment, a question or a finding, and the hold-out. Nothing held an agent to that list. An agent that ends its turn anywhere else has stopped for nothing, and the change then waits until someone looks.
 
-`hooks/ctdd-continue.py` is a `Stop` hook. When a turn ends it finds the plan the session's tools named last and asks `check-plan.py` where that change stands. If the plan is approved at its current revision and the next step is the agent's own, it blocks the stop and names that step. The agent goes on, or asks what it needs to ask and stops again.
+`hooks/ctdd-continue.py` is a `Stop` hook. When a turn ends it finds the plan the session's tools named last and asks `check-plan.py` where that change stands. It blocks the stop, and names the next step, only when all of this holds: the last thing you gave the session was a go-ahead, the agent then edited or ran something, its last message asks nothing and names no finding, the plan is approved at its current revision, and the files say the next step is the agent's own. The agent goes on, or asks what it needs to ask and stops again.
 
-It reads and never writes, and when in doubt it lets the stop stand. It says nothing when a stop hook already continued this turn, in plan mode, while a background task or a scheduled wake-up is pending, when the agent's last message asks something or names a finding, when the turn edited nothing and ran nothing, when `ctdd-change` did not run in the session or no plan is found, and when the change is waiting at one of its stops. It never approves anything and never answers a question, and a second attempt to stop always succeeds.
+Your last word decides. A go-ahead is an approval, a release or a "continue": short, in English, and with nothing in it that holds the agent back. After anything else the hook says nothing, so "commit and stop there for today", a side task, a question of yours, a tool call you refused or an interruption all leave the stop alone. A message you type while the agent is working counts as your last word, and so does your answer to a question it asked through the question tool.
+
+It reads and never writes, and when in doubt it lets the stop stand. It also says nothing when a stop hook already continued this turn, in plan mode, while a background task or a scheduled wake-up is pending, when `ctdd-change` did not run in the session or no plan is found, and when the change is waiting at one of its stops. It never approves anything and never answers a question, and a second attempt to stop always succeeds.
 
 To enable it, add the `Stop` entry of `hooks/hooks.json.example` to `hooks/hooks.json` and run `/reload-plugins`. `hooks/hooks.windows.json.example` has the same entry with the `py -3` launcher. It is independent of the spec-edit hook's two entries, so take either or both. To turn it off, remove the entry.
 
-Two limits. Under a phased plan it says nothing from the release of the pause until the verification is saved, because the files beside the plan cannot tell a finished phase from the middle of one. And what was checked is narrow. Claude Code itself ran the hook in four real sessions, on one CLI version on Windows with Git Bash, each against a synthetic approved plan. In two the next step was the agent's own and the model ended on a plain report: the hook's block reached the model, the turn continued, and the next stop passed. In the third the model ended on a question, and in the fourth the plan was phased with its pause released: the hook said nothing in both. Its other decisions are covered by its tests. It has not yet run inside a real change, nor on Linux or macOS.
+Its limits. Under a phased plan it says nothing from the release of the pause until the verification is saved, because the files beside the plan cannot tell a finished phase from the middle of one. It says nothing when your go-ahead was a resume through a slash command, or the choice of an option whose label does not read as assent. And it finds no plan when the session's shell has moved into a subfolder of the project.
+
+What was checked is narrow. Claude Code itself ran the hook in real sessions, on one CLI version on Windows with Git Bash, each against a synthetic approved plan. After "go on", the model ran a command and stopped: the hook's block reached the model, the turn continued, and the next stop passed. After "run it and stop there for today", and with "stop there" typed while the model was working, the hook said nothing. Its other decisions are covered by its tests. It has not yet run inside a real change, nor on Linux or macOS.
+
+The first version of this hook, in 0.61.0, blocked after any turn that had done work, whatever you had said. Do not enable that one: take the hook from 0.61.1 or later.
 
 ## Hold-out acceptance tests
 
@@ -313,7 +321,7 @@ ctdd/
 │   ├── ctdd-continue.py               ← sends an agent back to work between the stops
 │   └── test_ctdd_continue.py          ← its test suite
 ├── scripts/
-│   ├── check-plan.py                  ← lints a plan; --diff cross-checks trivial claims; --next says where a change stands
+│   ├── check-plan.py                  ← lints a plan; --diff cross-checks trivial claims; --next says where a change stands; --as-built prints the block that says how it was built; --cases lists what the tests cover, step by step
 │   ├── check-spec-surface.py          ← lists which tests/contracts/ADRs a diff touches
 │   ├── gen-authz-matrix.py            ← authz matrix from OpenAPI (--check is a CI drift gate)
 │   ├── check-redstate.py              ← verifies new tests were seen failing before implementation

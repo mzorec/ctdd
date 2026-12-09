@@ -108,7 +108,7 @@ Execute steps 0–10 in ascending order. Until an Approval record exists for the
    1. Stop for the required sealed hold-out result from the named runner, asking write / decline; when it was declined at the gate, do not stop. Resolve it to `passed`, `failed`, `declined by human`, or `NOT RUN — <reason>`; only the human declines *or* confirms the runner is unavailable, so `NOT RUN` needs the same prompt a decline does; `failed` blocks.
    2. Set Back-translation to one sentence derived from the changed tests alone, beside the business requirement so the human compares prose to prose, or to `n/a — no test diff`.
    3. Read `references/execution.md` now even if read earlier; re-run its checkers and assemble its exact packet.
-   4. Stop and hand the `ctdd-review` verdict to the human: print what 8.4's command emits with `--stat` added, name the final diff, and wait. Never load `ctdd-review` here, and never dispatch it yourself unless asked. When asked, record it in the packet's `Review:` field.
+   4. Stop and hand the `ctdd-review` verdict to the human: name the final diff and wait. Never load `ctdd-review` here, and never dispatch it yourself unless asked. When asked, record it in the packet's `Review:` field.
 
 10. **Write a colocated note only when triggered.** Enter: step 9 printed the packet, and before 9.4 hands over the diff. Emit: Colocated note, or nothing.
    1. Write no note for behavior already expressed by a test or contract.

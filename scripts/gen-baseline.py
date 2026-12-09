@@ -5,9 +5,10 @@
 
 Why this exists: `diff-base` is not a note for the reader. It is the literal
 argument four later checks take — `check-spec-surface.py --git <diff-base>` at
-3.3 and 8.4, the packet's re-run at 9.3, and the same script's `--stat` at
-9.4 — so a hand-derived value is a hand-derived input to every mechanical check
-the method has. Deriving it here makes those four agree by construction.
+3.3 and 8.4, the packet's re-run at 9.3, and the same script's `--patch` at
+the 7.12 pause — so a hand-derived value is a hand-derived input to every
+mechanical check the method has. Deriving it here makes those four agree by
+construction.
 
 The second half is step 0.3. "Stop and ask which base to use when the target
 branch is absent, disputed, or has no merge-base" was a condition the agent had

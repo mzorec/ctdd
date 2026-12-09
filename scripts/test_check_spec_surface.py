@@ -1225,6 +1225,20 @@ class DiffWithUntrackedTests(unittest.TestCase):
         self.assertNotIn("redstate.log", r.stdout)
         self.assertIn("3 untracked file(s) of the plan's own", r.stdout)
 
+    def test_the_file_saying_what_was_built_is_the_plans_own(self):
+        """`<name>.as-built.md` is written beside the plan at a checkpoint and
+        at the end. It describes the change and is no part of it, so it stays
+        out of the diff the pause saves, by its stem like the logs."""
+        repo, plan = self._with_plan()
+        (plan.parent / "2026-11-11-set-state.as-built.md").write_text(
+            "### Whole change" + NL, encoding="utf-8", newline=NL)
+        out = repo / "full.diff"
+        r = self._run(repo, "--patch", str(out), "--plan", str(plan))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        body = out.read_text(encoding="utf-8")
+        self.assertIn("b/new.txt", body)
+        self.assertNotIn("as-built", body)
+
     def test_without_the_plan_they_are_counted_like_any_new_file(self):
         repo, _plan = self._with_plan()
         r = self._run(repo, "--stat")
@@ -1376,15 +1390,15 @@ class TwoEndedRuleTests(unittest.TestCase):
         self.assertIn("and under `phased` the last phase it covers as the next row records it.",
                       pause)
         checkpoint = self._line(self.execution, "| 8.7 stops with `red pause: phased`")
-        self.assertIn("Print the diff since the last stop and its evidence", checkpoint)
+        self.assertIn("Print its evidence — build result, every pin green", checkpoint)
         self.assertIn("ask how far to continue as a Decision prompt: the next phase, several, "
                       "or all that remain; recommend nothing.", checkpoint)
         self.assertIn('`Phase <N> released by: "<their message>"`, N the last phase released.',
                       checkpoint)
         rule = self._line(self.plan_format, "13. Set the red pause")
         self.assertIn("and the human says how far to go: one phase, several, or all.", rule)
-        self.assertIn("It stops again after the last phase they released, with its diff and "
-                      "evidence, while any remain.", rule)
+        self.assertIn("It stops again after the last phase they released, with its evidence, "
+                      "while any remain.", rule)
 
     def test_phased_is_drafted_for_more_than_one_phase_and_pause_is_not(self):
         """0.42.0 drafted the red pause by tier and width: `skip` at small,
@@ -1416,21 +1430,34 @@ class TwoEndedRuleTests(unittest.TestCase):
         row = self._line(self.execution, "| 8.7 stops with `red pause: phased`")
         self.assertIn("the invariant suite green (a failure is an 8.6 finding)", row)
 
-    def test_no_step_asks_git_for_a_stat_that_leaves_new_files_out(self):
-        """`git diff <base> --stat` omits untracked files, so the pause's stat
-        lacked every new file of the change, and one session staged them
-        intent-to-add and reset the index to get them in."""
+    def test_no_stop_prints_a_diff_stat_or_a_diff(self):
+        """0.57.0 had the pause and the hand-over print a diff stat, one line
+        per changed file, and the pause the diff as well; each checkpoint
+        printed the diff since the last stop. Shown a stat of some sixty
+        files at a real hand-over, the owner said it adds nothing: people read
+        a change in their own tools, which show it better. So no stop prints
+        the change. The pause still saves its diff beside the plan, where
+        `--next` reads it, taken from a copy of the index: `git diff <base>`
+        leaves new files out, and one session staged them intent-to-add and
+        reset the index to get them in."""
         surfaces = [self.skill] + [f.read_text(encoding="utf-8")
                                    for f in (self.CHANGE / "references").glob("*.md")]
         for text in surfaces:
-            self.assertNotIn("git diff <diff-base> --stat", text)
+            self.assertNotIn("--stat", text)
+            self.assertNotIn("git diff <diff-base>", text)
         self.assertIn("check-spec-surface.py\" --git <diff-base> --plan <plan-path>`",
                       self._line(self.skill, "4. Run `python3"))
-        self.assertIn("print what 8.4's command emits with `--stat` added",
-                      self._line(self.skill, "4. Stop and hand the `ctdd-review` verdict"))
+        handover = self._line(self.skill, "4. Stop and hand the `ctdd-review` verdict")
+        self.assertIn("to the human: name the final diff and wait.", handover)
+        self.assertNotIn("print", handover.lower())
         row = self._line(self.execution, "| 7.12 stops and the approved line")
-        self.assertIn("Run 8.4's command with `--stat --patch <plan-dir>/<name>.prered.diff` added", row)
+        self.assertIn("Run 8.4's command with `--patch <plan-dir>/<name>.prered.diff` added", row)
         self.assertIn("never touches the index, and neither do you", row)
+        self.assertNotRegex(row, r"\bstat\b")
+        self.assertNotIn("the diff it wrote", row)
+        checkpoint = self._line(self.execution, "| 8.7 stops with `red pause: phased`")
+        self.assertNotIn("diff", checkpoint)
+        self.assertNotIn("diff", self._line(self.plan_format, "13. Set the red pause"))
 
 
 class QuotedPathTests(unittest.TestCase):
@@ -1778,7 +1805,17 @@ class CrossSkillAgreementTests(unittest.TestCase):
     # and the two release rows were drafted after the estimate. Told of the
     # 41 over, the owner chose to keep 52,050 the same day rather than take
     # a displacement for it.
-    MAX_PLAN_GATED_METHODOLOGY_CHARS = 52050
+    #
+    # 52,050 — 52,400 in 0.63.0, approved by the owner on 2026-12-09: each
+    # test in a plan names the step of the flow it covers and says what it
+    # covers in plain words, so that the gate can print the flow with the
+    # cases under each step that changes. plan-format.md is +349, taking the
+    # route from 51,987 to 52,336: a `flow:` line and a reworded `covers:`
+    # placeholder in the skeleton, and on every test of the example a
+    # `flow:` line and a `covers:` sentence rewritten in plain words, which
+    # is what agents copy. No displacement was found worth making, and the
+    # owner approved the move.
+    MAX_PLAN_GATED_METHODOLOGY_CHARS = 52400
     """ctdd-tests keeps craft work (de-flaking, altitude, renaming) out of the
     plan gate, while every consumer of the diff — this script, the hook, and
     ctdd-review — reads any modified test as a changed requirement. Both are
@@ -2430,6 +2467,48 @@ class CrossSkillAgreementTests(unittest.TestCase):
                       "which approved item authorised it, which is the question "
                       "the human actually asked")
 
+    def test_a_checkpoint_and_the_hand_over_ask_what_was_built(self):
+        """After a phase and at the hand-over the agent says how it built the
+        change and which judgment calls it took, in the block that
+        `check-plan.py --as-built` prints (finding #62). Of the stops of the
+        pilot only the pause before implementing pointed the human at
+        anything, because only its row asked for it.
+
+        The format has one home, the script that prints it. A second copy in
+        a skill or a reference is how the pause ended up with a table and a
+        file list saying the same thing, so no skill file may carry the
+        block's headings."""
+        ex = (self._skills() / "ctdd-change" / "references"
+              / "execution.md").read_text(encoding="utf-8")
+        run = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" <plan-path> --as-built`'
+        check = [l for l in ex.split(chr(10))
+                 if l.startswith("|") and "a phase's implementation is complete" in l]
+        self.assertEqual(len(check), 1, "the phase-checkpoint row moved")
+        self.assertIn(run, check[0], "a finished phase is not asked how it was built")
+        self.assertLess(check[0].index("the released phases' files serve"), check[0].index(run),
+                        "what was built comes after the evidence that it holds")
+        self.assertLess(check[0].index(run), check[0].index("being continued to"),
+                        "what was built comes before the phase the human is asked about")
+        assembly = ex[ex.index("## Review packet assembly"):ex.index("## Review packet shape")]
+        self.assertIn(run, assembly, "the hand-over is not asked how the change was built")
+        self.assertLess(assembly.index("<name>.packet.md"), assembly.index(run),
+                        "the packet is the evidence and is printed first; the calls are "
+                        "the last thing the human reads before the diff")
+        # Read from the script, so that what is forbidden in the skill is always
+        # what the script prints, whatever the headings are called by then.
+        import importlib.util as _util
+        spec = _util.spec_from_file_location(
+            "check_plan_as_built", self._skills().parent / "scripts" / "check-plan.py")
+        script = _util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        surfaces = sorted(self._skills().rglob("*.md"))
+        self.assertGreater(len(surfaces), 8, "the skill files were not found")
+        for heading in (script.AS_BUILT_HOW, script.AS_BUILT_CALLS):
+            self.assertGreater(len(heading), 10, "a heading this short would match prose")
+            for f in surfaces:
+                self.assertNotIn(heading, f.read_text(encoding="utf-8"),
+                                 f"{f.parent.name}/{f.name} describes the block a second time")
+
     def test_the_phase_checkpoint_shows_what_continuing_means(self):
         """A checkpoint printed the finished phase's diff and evidence and then
         asked whether to continue, with the thing being continued *to* last seen
@@ -2926,6 +3005,20 @@ class CrossSkillAgreementTests(unittest.TestCase):
         if "consumer pin: `pacts/checkout-web" in ex.lower():
             self.assertNotIn("no consumer contract exists for the checkout", gaps)
 
+    def test_the_covers_line_asks_for_plain_words_and_names_no_reader(self):
+        """The skeleton asked for plain words "for a reviewer who knows the
+        domain". The owner, 2026-12-09: that is usually true of the reviewer,
+        and it is no ground for an agent to leave out what such a reader would
+        know. So the line says what to write and names no reader. It is
+        asserted whole: a fragment can stay true while the line around it
+        grows the assumption back."""
+        fmt = (self._skills() / "ctdd-change" / "references"
+               / "plan-format.md").read_text(encoding="utf-8")
+        skeleton = fmt.split("## Complete example", 1)[0]
+        self.assertEqual(
+            ["  - covers: <the situation, then what happens, in plain words>."],
+            [l for l in skeleton.split("\n") if l.strip().startswith("- covers:")])
+
     def test_an_adr_reaches_the_status_its_freeze_needs(self):
         """`Accepted` appeared only in a rule and the template's enum, and the rule
         said *once the change has shipped* — which is after the workflow ends, so
@@ -3015,9 +3108,14 @@ class CrossSkillAgreementTests(unittest.TestCase):
             f.read_text(encoding="utf-8")
             for f in list(self._skills().glob("*/SKILL.md"))
             + list((self._skills() / "ctdd-change" / "references").glob("*.md")))
+        # `--stat` is not here: it prints for a person and checks nothing, and
+        # since 0.61.2 no step may print it (test_no_stop_prints_a_diff_stat_or_a_diff).
+        # `--cases` is not here either: it prints for a person and checks
+        # nothing, the gate's last line names it when cases were counted, and
+        # no step runs it unasked.
         for flag in ("--plan ", "--diff ", "--approval ", "--post-approval",
                      "--plan-dir", "--tests-from", "--expect-pass", "--git ",
-                     "--stat", "--patch "):
+                     "--patch ", "--as-built"):
             self.assertIn(flag, surfaces,
                           f"{flag.strip()} is implemented but no step invokes it")
 

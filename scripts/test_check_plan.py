@@ -2496,6 +2496,57 @@ class AmendmentGateTests(unittest.TestCase):
         self.assertNotIn("Assumptions", same[0])
         self.assertIn("Behavior flow", same[0])
 
+    def test_a_flow_line_changed_alone_leaves_the_tests_unchanged_in_the_delta(self):
+        """Pinned as 0.63.0 left it, which did not touch the delta block: the
+        delta compares each test's name and its `covers:`, `path:`, `red:` and
+        `needs:` lines, and not its `flow:` line, and the gate-visible parts it
+        compares do not include the tests. So a test moved to another step is
+        shown only by the amendment entry that records it; the block says the
+        tests are unchanged and grants the lighter lane. The altitude table is
+        printed again when the test moved is a new-behavior test, because the
+        delta compares that lane's text to decide it, and not for a pin."""
+        rev = self.approved(EXAMPLE)
+        moved = flow_of(EXAMPLE, "a capture of one cent,", "3.")
+        r = self.gate(moved)
+        self.assertEqual(1, r.returncode, r.stdout)
+        self.assertIn(f"check-plan: AMENDED WITHOUT AN ENTRY — the plan is not the revision "
+                      f"{rev} that was approved, and neither `Amendments` nor `Decisions "
+                      f"confirmed in session` records anything since.", r.stdout.split(NL))
+        entry = ("- A1, at the gate. Old: `capture_succeeds_when_amount_is_one_cent` names "
+                 "step 2. New: it names step 3.")
+        head = [f"Plan: p.md (large) — what changed since revision {rev}, which you approved",
+                "", "Amendments since then:", entry, "",
+                f"Otherwise unchanged since revision {rev}: the decision summary, the `Risk:` "
+                "line, Hold-out, Behavior flow, Known gaps, Assumptions, Uncovered or "
+                "ambiguous, Structure.", "",
+                "Tests: unchanged since then — the same 4 new-behavior and 4 preservation "
+                "test names, with the same `covers:` lines. After approval, verification is "
+                "scoped to what this amendment touches, and the whole verification still runs "
+                "once before the review packet."]
+        altitude = ["Test altitude — test layer | owning layer",
+                    "  capture_succeeds_when_amount_is_below_authorized  ? | ?",
+                    "  capture_succeeds_when_amount_is_one_cent  ? | ?",
+                    "  capture_succeeds_when_amount_is_one_cent_below_authorized  ? | ?",
+                    "  capture_fails_when_released_remainder_is_recaptured  ? | ?",
+                    "  (layers not configured — set `layers` in .ctdd.json, "
+                    "lowest;…;highest, or CTDD_LAYERS, to check placement)"]
+        lighter = ("check-plan: the tests are unchanged, so once approved this amendment takes "
+                   "the lighter lane: test edits through `ctdd-tests`' craft-edit lane, then "
+                   "the build, the plan's invariant suite and the tests the amendment touches. "
+                   "Step 8.3 runs in full once before the review packet.")
+
+        def shown(r):
+            self.assertEqual(0, r.returncode, r.stdout)
+            lines = self.block(r).split(NL)
+            lines = lines[1:next(i for i, l in enumerate(lines) if l.startswith("Gate token:"))]
+            while lines and not lines[-1].strip():
+                lines.pop()
+            self.assertIn(lighter, r.stdout.split(NL))
+            return lines
+        self.assertEqual(head + [""] + altitude, shown(self.gate(with_amendment(moved, entry))))
+        pin = flow_of(EXAMPLE, "a capture of zero", "1.")
+        self.assertEqual(head, shown(self.gate(with_amendment(pin, entry))))
+
     def test_an_approved_plan_amended_with_no_entry_fails(self):
         """`An amendment voids the previous approval` - so every change to an
         approved plan is one, and one with no record cannot be shown."""
@@ -3474,6 +3525,11 @@ class NextStepTests(unittest.TestCase):
                              ("NOT RUN — the sealed runner is not installed here", "none")):
             plan = NEXT_HOLDOUT.replace("- result: pending", "- result: " + result)
             self.assertEqual(stop, self.at("pins-after", plan), result)
+        # A required hold-out whose block records no result at all still waits:
+        # nothing written is not an answer.
+        unrecorded = NEXT_HOLDOUT.replace("- result: pending" + NL, "")
+        self.assertNotIn("- result:", unrecorded)
+        self.assertEqual("hold-out", self.at("pins-after", unrecorded))
 
     def test_a_required_holdout_does_not_wait_before_step_nine(self):
         """It is asked for at 9.1 and nowhere earlier, so a pending result does
@@ -3483,6 +3539,46 @@ class NextStepTests(unittest.TestCase):
 
     def test_a_saved_packet_is_the_handover(self):
         self.assertEqual("done", self.at("packet"))
+
+    def test_a_log_that_does_not_verify_is_a_finding_and_never_the_agents_own_step(self):
+        """0.61.0 read these as `none`, beside a `Next:` line that tells the
+        agent to stop: a pin failing against the unchanged code, a new test
+        passing before any code was written, and a pin the change broke. The
+        stop hook reads `stop`, so it would have sent an agent on past each.
+        An independent review found it the day it shipped. The key and the
+        line now say the same thing."""
+        self.at("pins")
+        self.put("p.pinstate.log", PIN_RED)
+        self.assertEqual("finding", self.stop())
+        self.assertIn("does not verify as pin pass", self.next()[2])
+
+        self.at("red")
+        self.put("p.redstate.log", NEW_GREEN)
+        self.assertEqual("finding", self.stop())
+        self.assertIn("does not verify as intended red", self.next()[2])
+
+        self.at("verify")
+        self.put("p.pinstate-after.log", PIN_RED)
+        self.assertEqual("finding", self.stop())
+        self.assertIn("is a broken pin: stop and report it", self.next()[2])
+
+    def test_a_log_that_is_missing_is_still_the_agents_own_step(self):
+        """The other half: a lane whose log is not there yet is work to do,
+        not something to report."""
+        self.assertEqual("none", self.at("approval"))
+        self.assertEqual("none", self.at("pins"))
+        self.assertEqual("none", self.at("verify"))
+
+    def test_a_failed_holdout_blocks_and_the_line_says_so(self):
+        """0.61.0 printed `stop at 9.1 for the hold-out result` for a result
+        that was already there and had failed."""
+        failed = NEXT_HOLDOUT.replace("- result: pending",
+                                      "- result: failed — the sealed test for 33.33 fails")
+        self.assertEqual("hold-out", self.at("pins-after", failed))
+        self.assertEqual(
+            "Next: 9: the hold-out is recorded as failed, which blocks the packet. Stop and "
+            "tell the human: step 9 goes no further until they decide what follows.",
+            self.next()[2])
 
     def test_with_the_packet_saved_it_is_done(self):
         self.reach("packet")
@@ -3568,6 +3664,1072 @@ class NextStepTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("trivial-risk declaration", r.stdout)
         self.assertNotIn("Next:", r.stdout)
+
+# What one stop leaves in `<name>.as-built.md`, and a later one with nothing
+# to list. The numbers inside the sentences are there on purpose: only a
+# number that opens a line counts.
+AS_BUILT_ONE = ("### Phase 1: the note limit" + NL + NL
+                + "How I built it" + NL + NL
+                + "- `a.cs`: a note over 500 characters is refused before it is stored." + NL + NL
+                + "Judgment calls to review" + NL + NL
+                + "1. The limit is a constant in `a.cs`. The other way reads it from settings, "
+                  "which nothing asks for." + NL
+                + "2. The refusal is a 400. The other way, a 422, would be a second code for "
+                  "one kind of fault." + NL
+                + "3. The note is trimmed before it is measured. Untrimmed, a note of 499 "
+                  "characters and two spaces would be refused." + NL)
+AS_BUILT_TWO = ("### Phase 2: the route" + NL + NL
+                + "How I built it" + NL + NL
+                + "- The route: as its rows said." + NL + NL
+                + "Judgment calls to review" + NL + NL
+                + "4. The refusal carries the limit in its body. The other way leaves the "
+                  "caller to know it." + NL
+                + "5. The route is versioned with the others. The other way gives it a "
+                  "version of its own." + NL)
+AS_BUILT_NO_CALL = ("### Phase 2: the route" + NL + NL
+                    + "How I built it" + NL + NL
+                    + "- The route: maps the refusal to its status." + NL + NL
+                    + "Judgment calls to review" + NL + NL
+                    + "none: nothing new to review" + NL)
+PHASED_PLAN = LANE_PLAN.replace("red pause: skip", "red pause: phased")
+# The same plan once 7.12 has appended its rows, which the human has read.
+PAUSED_PLAN = PHASED_PLAN + INTENDED
+
+
+class AsBuiltTests(unittest.TestCase):
+    """`--as-built` prints the block an agent fills in after a phase and at
+    the end of a change: how it was built, one bullet per area, and the
+    judgment calls it took where the plan left the choice open, numbered so
+    that the human can answer by number. Why it exists is finding #62.
+
+    The script prints and reads; the agent writes the file. Each test leaves
+    beside a plan what a change has at one stop and reads the block back. What
+    the block tells the agent is asserted a whole sentence at a time, and so
+    are the lines an agent copies: a cold read found a fragment of each rule
+    still in the output while the rule around it said the opposite, and a
+    second one found the example put back to what the first had flagged, with
+    every test passing both times.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+
+    def put(self, name, text):
+        # newline="" writes the text as it is, so a case can carry its own endings.
+        (self.dir / name).write_text(text, encoding="utf-8", newline="")
+
+    def ask(self, *args):
+        env = dict(os.environ)
+        for var in ("CTDD_LAYERS", "CTDD_HARNESSES", "CLAUDE_PROJECT_DIR"):
+            env.pop(var, None)
+        return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=60,
+                              env=env, cwd=str(self.dir))
+
+    def block(self, plan=LANE_PLAN, held=None):
+        """The lines `--as-built` prints for `plan`, with `held` already in
+        the file beside it."""
+        self.put("p.md", plan)
+        if held is not None:
+            self.put("p.as-built.md", held)
+        r = self.ask("p.md", "--as-built")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.split(NL)
+
+    @staticmethod
+    def asked(lines):
+        """The numbers of the calls the block asks for: its numbered lines
+        that still hold a placeholder."""
+        return [l.split(".")[0] for l in lines if re.match(r"\d+\. <", l)]
+
+    @staticmethod
+    def headings(lines):
+        return [l for l in lines if l.startswith("### ")]
+
+    def says(self, lines, *sentences):
+        said = NL.join(lines)
+        for sentence in sentences:
+            self.assertIn(sentence, said)
+
+    def test_the_first_block_goes_in_a_file_beside_the_plan(self):
+        lines = self.block()
+        self.assertEqual("check-plan: as built. Nothing is written for this change yet.",
+                         lines[0])
+        self.says(lines, "Write the block below to p.as-built.md, filled in, and print the "
+                         "same block once in your reply.",
+                  "It is no part of the plan: the plan stays as the human approved it.")
+        self.assertEqual(["### Whole change"], self.headings(lines))
+        self.assertLess(lines.index("### Whole change"), lines.index("How I built it"))
+        self.assertLess(lines.index("How I built it"), lines.index("Judgment calls to review"))
+        self.assertEqual(["1"], self.asked(lines))
+
+    def test_each_list_stands_apart_from_its_label(self):
+        """A numbered list may follow a line of text directly only when it
+        starts at 1. A later block starts at 4, and without the empty line its
+        calls would render as one paragraph."""
+        for held in (None, AS_BUILT_ONE):
+            lines = self.block(held=held)
+            at = lines.index("How I built it")
+            self.assertEqual("", lines[at + 1])
+            self.assertTrue(lines[at + 2].startswith("- <"), lines[at + 2])
+            at = lines.index("Judgment calls to review")
+            self.assertEqual("", lines[at + 1])
+            self.assertRegex(lines[at + 2], r"^\d+\. <")
+
+    def test_a_call_is_asked_for_in_three_parts(self):
+        """What was chosen, the other way, and what follows: the three parts
+        are what made the form informative to the owner."""
+        calls = [l for l in self.block() if re.match(r"\d+\. <", l)]
+        self.assertEqual(["1. <What you chose where the plan left the choice to you.> "
+                          "<The other way.> <What follows from it.>"], calls)
+
+    def test_a_later_block_is_appended_and_numbers_its_calls_on(self):
+        lines = self.block(PHASED_PLAN, held=AS_BUILT_ONE)
+        self.assertEqual(["4"], self.asked(lines))
+        self.assertEqual("check-plan: as built. p.as-built.md holds 1 block "
+                         "(Phase 1: the note limit).", lines[0])
+        self.says(lines,
+                  "Append the block below to p.as-built.md, filled in, and print the same "
+                  "block once in your reply.",
+                  "Number its calls on from 4: this script reads the calls in the file as "
+                  "running to 3. If the file's highest call says otherwise, start at the "
+                  "number after it; a refused or struck-through call keeps its number.",
+                  "Every call of a change has a number of its own, and the human answers by "
+                  "number.",
+                  "Leave the earlier blocks as they are.",
+                  "If nothing was built since the last block, add nothing.")
+        two = self.block(PHASED_PLAN, held=AS_BUILT_ONE + NL + AS_BUILT_TWO)
+        self.assertEqual("check-plan: as built. p.as-built.md holds 2 blocks "
+                         "(Phase 1: the note limit; Phase 2: the route).", two[0])
+        self.assertEqual(["6"], self.asked(two))
+        # The script's number is a default. It says how far it read the calls
+        # as running, so that an agent who can see the file can tell when the
+        # reading is off. It says "highest", not "last": in a file whose last
+        # block was numbered from 1 again, the last call is 2, and the number
+        # after it is in use. And it says a refused call keeps its number, or
+        # an agent that no longer counts one as a call would give it out again.
+        self.says(self.block(PHASED_PLAN, held=AS_BUILT_NO_CALL),
+                  "Number its calls on from 1: this script reads no call in the file. If the "
+                  "file's highest call says otherwise, start at the number after it; a "
+                  "refused or struck-through call keeps its number.")
+
+    def test_a_block_with_nothing_to_list_keeps_the_count(self):
+        for held, first in ((AS_BUILT_NO_CALL, "1"),
+                            (AS_BUILT_ONE + NL + AS_BUILT_NO_CALL, "4")):
+            self.assertEqual([first], self.asked(self.block(PHASED_PLAN, held=held)), held)
+
+    def test_a_number_is_never_given_twice(self):
+        """The number is what the human answers by. Counting on from 1 broke
+        at the first missing number and handed out the next ones again: a
+        refused call struck through, a call removed, a block written above
+        an earlier one. Reading only a plain `5.` missed the highest call
+        whenever a person or an agent had marked it: `(refused) 5.`, a quote
+        mark, a bullet, bold closed before the dot. Reading only under a
+        label it recognised left a block unread whenever its label was
+        written a little differently. So every line is read however it marks
+        its number, except a how list that a calls label closes, and the
+        count is never less than the number of numbered lines. That errs
+        toward skipping a number. What it prints is still a default: the
+        agent is told to check it against the file."""
+        both = AS_BUILT_ONE + NL + AS_BUILT_TWO
+        fence = chr(96) * 3
+        cases = [
+            ("as written", both, "6"),
+            ("a call written with a bracket", AS_BUILT_ONE + "4) The fourth call." + NL, "5"),
+            ("a refused call struck through",
+             both.replace("3. The note is trimmed", "~~3. The note is trimmed"), "6"),
+            ("the last call struck through",
+             AS_BUILT_ONE.replace("3. The note is trimmed", "~~3. The note is trimmed"), "4"),
+            ("a call removed", both.replace(
+                "2. The refusal is a 400. The other way, a 422, would be a second code for "
+                "one kind of fault." + NL, ""), "6"),
+            ("a later block written above an earlier one",
+             AS_BUILT_TWO + NL + AS_BUILT_ONE, "6"),
+            ("the last block numbered from 1 again",
+             both.replace("4. The refusal carries", "1. The refusal carries").replace(
+                 "5. The route is versioned", "2. The route is versioned"), "6"),
+            ("every call indented", both.replace(NL + "1. ", NL + "  1. ").replace(
+                NL + "2. ", NL + "  2. ").replace(NL + "3. ", NL + "  3. ").replace(
+                NL + "4. ", NL + "  4. ").replace(NL + "5. ", NL + "  5. "), "6"),
+            ("a sample's fence left open in the first block",
+             AS_BUILT_ONE + fence + NL + "a sample" + NL + NL + AS_BUILT_TWO, "6"),
+            ("a file with CRLF endings", both.replace(NL, chr(13) + NL), "6"),
+            ("a file opening with a byte-order mark", chr(0xFEFF) + both, "6"),
+            ("a sentence opening with a year",
+             AS_BUILT_ONE + "2026. The year the limit was set." + NL, "4"),
+            ("a block headed with a phase number",
+             AS_BUILT_ONE + NL + "### Phase 7: a later phase" + NL, "4"),
+            ("the last block's label spelt another way",
+             both.replace("Judgment calls to review" + NL + NL + "4.",
+                          "Judgement calls to review" + NL + NL + "4."), "6"),
+            ("a later block above an earlier one, its label spelt another way",
+             AS_BUILT_TWO.replace("Judgment calls to review", "Judgement calls to review")
+             + NL + AS_BUILT_ONE, "6"),
+            ("blocks without headings, the first one's label spelt another way",
+             AS_BUILT_TWO.replace("### Phase 2: the route" + NL + NL, "").replace(
+                 "Judgment calls to review", "Judgement calls to review")
+             + NL + AS_BUILT_ONE.replace("### Phase 1: the note limit" + NL + NL, ""), "6"),
+            ("the last block's label in capitals",
+             both.replace("Judgment calls to review" + NL + NL + "4.",
+                          "JUDGMENT CALLS TO REVIEW" + NL + NL + "4."), "6"),
+            ("the last block's label as a bullet",
+             both.replace("Judgment calls to review" + NL + NL + "4.",
+                          "- Judgment calls" + NL + NL + "4."), "6"),
+            ("the calls grouped under headings of their own",
+             both.replace(NL + "4. The refusal carries", NL + "#### Naming" + NL + NL
+                          + "4. The refusal carries").replace(
+                 NL + "5. The route is versioned", NL + "#### Placement" + NL + NL
+                 + "5. The route is versioned"), "6"),
+            ("a line of a sample between two calls",
+             both.replace(NL + "5. The route is versioned", NL + "# a comment in a sample" + NL
+                          + "5. The route is versioned"), "6"),
+            ("a second pair of labels under one heading",
+             both + NL + "How I built it" + NL + NL + "- 409: now returned for a taken note."
+             + NL + NL + "Judgment calls to review" + NL + NL
+             + "6. The check moved in front of the lock. Behind it, a taken note cost a "
+               "lock." + NL, "7"),
+            ("a block whose label was left out",
+             AS_BUILT_ONE.replace("Judgment calls to review" + NL + NL, ""), "4"),
+        ]
+        # The highest call, written the ways a person or an agent marks one.
+        for form in ("(refused) 5.", "REFUSED: 5.", "> 5.", "<s>5.", "<del>5.", "~~5.", "- 5.",
+                     "- [x] 5.", "**5.**", "**5**.", "_5._", "#### 5.", "- **5.**", "(5)",
+                     "5)", "5:", "Call 5.", "[5]", "| 5 |", "5" + chr(92) + ".",
+                     "5." + chr(0xA0), chr(9) + "5.", "    5.",
+                     "(zavrnjeno) 5.", "(odbito) 5.", chr(0x17D) + "eljeno 5.",
+                     "#### Call 5:"):
+            cases.append(("the highest call written `%s`" % form.strip(),
+                          both.replace("5. The route is versioned",
+                                       form + " The route is versioned"), "6"))
+        cases.append(("no space after the number",
+                      both.replace("5. The route is versioned", "5.The route is versioned"),
+                      "6"))
+        for label, held, first in cases:
+            with self.subTest(label):
+                self.assertEqual([first], self.asked(self.block(PHASED_PLAN, held=held)))
+        # What costs a number and never repeats one: a step nested under a
+        # call, a quoted listing, a sentence wrapped before a number.
+        gaps = (
+            ("a step nested under a call", AS_BUILT_ONE + "   4. a nested step" + NL, 4),
+            ("a quoted listing", AS_BUILT_ONE + fence + NL + "4. quoted" + NL + fence + NL, 4),
+            ("a sentence wrapped before a number",
+             AS_BUILT_ONE.replace("The refusal is a 400. The other way",
+                                  "The refusal is a" + NL + "400. The other way"), 3),
+            ("a later block headed one level up",
+             both.replace("### Phase 2: the route", "## Phase 2: the route"), 5),
+            ("a how list whose label is not one the script knows",
+             both.replace("How I built it" + NL + NL + "- The route",
+                          "What I built" + NL + NL + "- 409: taken." + NL + "- The route"), 5),
+        )
+        for label, held, highest in gaps:
+            with self.subTest(label):
+                first = self.asked(self.block(PHASED_PLAN, held=held))
+                self.assertEqual(1, len(first), first)
+                self.assertGreater(int(first[0]), highest)
+
+    def test_how_it_was_built_costs_no_number(self):
+        """A reader wide enough to find a marked call also found numbers in
+        everything else: a bullet opening `409:` made the next call 410, and
+        a quoted `[MaxLength(500)]` made it 501. Notes on backend work are
+        full of status codes, so only a block's list of calls is read,
+        however its label is written."""
+        fence = chr(96) * 3
+        how = "- `a.cs`: a note over 500 characters is refused before it is stored." + NL
+        extras = (
+            ("a bullet opening with a status code", "- 409: returned when the note is taken."),
+            ("sub-bullets of codes", "  - 400: too long" + NL + "  - 409: taken" + NL
+             + "  - 422: empty"),
+            ("a table of codes", "| 409 | taken |" + NL + "| 422 | empty |"),
+            ("a quoted sample", fence + NL + "[MaxLength(500)]" + NL + "case 409:" + NL + fence),
+            ("a migration number", "- Migration 42: adds the column."),
+            ("a runtime version", "- Java 17: the record type is used."),
+            ("numbered steps", "1. read" + NL + "2. check" + NL + "3. store" + NL + "4. answer"),
+            ("a refused call named in a bullet", "- Call 3: the limit now comes from settings."),
+        )
+        labels = (("plain", "Judgment calls to review"),
+                  ("in bold", "**Judgment calls to review**"),
+                  ("as a heading", "#### Judgment calls to review"),
+                  ("with a colon", "Judgment calls to review:"))
+        for said, extra in extras:
+            for style, label in labels:
+                with self.subTest(said + ", the label " + style):
+                    held = (AS_BUILT_ONE.replace(how, how + extra + NL) + NL
+                            + AS_BUILT_TWO).replace("Judgment calls to review", label)
+                    self.assertEqual(["6"], self.asked(self.block(PHASED_PLAN, held=held)))
+
+    def test_only_a_heading_of_the_blocks_own_level_names_a_block(self):
+        fence = chr(96) * 3
+        held = (AS_BUILT_ONE + fence + NL + "# a comment" + NL + fence + NL
+                + "#### a note under the block" + NL)
+        self.assertEqual("check-plan: as built. p.as-built.md holds 1 block "
+                         "(Phase 1: the note limit).", self.block(PHASED_PLAN, held=held)[0])
+        # A byte-order mark sits in front of the first heading and hid it.
+        self.assertEqual("check-plan: as built. p.as-built.md holds 1 block "
+                         "(Phase 1: the note limit).",
+                         self.block(PHASED_PLAN, held=chr(0xFEFF) + AS_BUILT_ONE)[0])
+        # An agent that writes the two labels as headings has not written
+        # three blocks.
+        labelled = AS_BUILT_ONE.replace("How I built it", "### How I built it").replace(
+            "Judgment calls to review", "### Judgment calls to review")
+        lines = self.block(PHASED_PLAN, held=labelled)
+        self.assertEqual("check-plan: as built. p.as-built.md holds 1 block "
+                         "(Phase 1: the note limit).", lines[0])
+        self.assertEqual(["4"], self.asked(lines))
+
+    def test_a_phased_plan_is_asked_which_phase_just_finished(self):
+        """A checkpoint also prints the block of the phase being continued to,
+        and one real checkpoint printed the wrong phase's. The heading says
+        which phase this one is about, and what to write when the block is
+        not a phase: a correction, or work after the last phase."""
+        head = ("### <Phase N, the one just finished, or Phases N to M: the label its phase "
+                "block carried. When this block is not a phase, what it covers, in a few "
+                "words>")
+        self.assertEqual([head], self.headings(self.block(PHASED_PLAN)))
+        self.assertEqual([head], self.headings(self.block(PHASED_PLAN, held=AS_BUILT_ONE)))
+
+    def test_a_second_block_of_an_unphased_plan_says_what_it_covers(self):
+        """Review feedback inside the approved scope re-enters step 8 and
+        passes step 9 again. Two blocks headed `Whole change` would not say
+        which is which."""
+        heads = self.headings(self.block(held="### Whole change" + NL + NL + "How I built it"
+                                         + NL + NL + "- `a.cs`: refuses the long note." + NL))
+        self.assertEqual(["### <What this block covers, in a few words>"], heads)
+
+    def test_the_bullets_do_not_say_the_plans_rows_again(self):
+        """A plan whose pause was not skipped carries one sentence per file
+        under `## Intended change`, and the human has read it. A plan that
+        skipped the pause was never shown how it would be built. The line an
+        agent fills in and the example it copies say the same as the rule."""
+        rows = ("The plan's `## Intended change` already says, row by row, what was to "
+                "change, and the human has read it: where an area landed as its rows said, "
+                "say so in a few words, and spend the bullet on what the rows did not say. "
+                "Where it did not land as they said, say so: the rule on departures below "
+                "says where it is listed.")
+        none = ("Say how the code now does what the plan asked, and what follows for "
+                "whoever uses it: the human approved the behavior and has not been shown "
+                "how it was built.")
+        paused, skipped = self.block(PAUSED_PLAN), self.block(LANE_PLAN)
+        self.says(paused, rows)
+        self.assertIn("- <An area, a file or a group of files>: <as its rows said, what the "
+                      "rows did not say, or that it departs from them>. <The one consequence "
+                      "worth knowing.>", paused)
+        self.assertIn("- `CaptureService`: as its rows said. A captured payment keeps the "
+                      "record of its released remainder for good: nothing clears it.", paused)
+        self.assertNotIn(none, NL.join(paused))
+        self.says(skipped, none)
+        self.assertIn("- <An area, a file or a group of files>: <how it now does what the "
+                      "plan asked, in plain words>. <The one consequence worth knowing.>",
+                      skipped)
+        self.assertIn("- `CaptureService`: a captured payment records that its remainder was "
+                      "released, and a later capture is refused from that record, before its "
+                      "amount is looked at.", skipped)
+        self.assertNotIn("Intended change", NL.join(skipped))
+        self.assertNotIn("rows", NL.join(skipped))
+        for lines in (paused, skipped):
+            self.says(lines, "One bullet per area the work touched since the last block, not "
+                             "one per file.",
+                      "Do not list the edits: the human reads the diff in their own tool.")
+            self.assertIn("1. The released remainder is a field on the payment, not a row of "
+                          "its own. The other way keeps a history of releases. Nothing asks "
+                          "for one, and it would need a table of its own.", lines)
+            self.assertNotIn("the amount check accepts", NL.join(lines))
+
+    def test_a_call_is_put_to_the_human_once(self):
+        """The owner asked for the format on one condition: an important
+        finding is never said in two places."""
+        self.says(self.block(),
+                  "A call that the plan or an earlier block already put to the human is "
+                  "not listed again.",
+                  "When the human refused an earlier call, leave the earlier block as it is "
+                  "and say what replaced it, naming that call's number: in a bullet where "
+                  "they told you what to do, as a new call where you chose again.",
+                  "When there is nothing to list, write `none: nothing new to review` under "
+                  "`Judgment calls to review`: the label is never left out.")
+
+    def test_a_departure_is_listed_where_nothing_else_shows_it(self):
+        """A departure from the plan has its place in the packet's
+        `Deviations`, and the packet is printed at the hand-over only. At a
+        checkpoint a phase that landed another way would have been released
+        on `none`."""
+        self.says(self.block(),
+                  "A departure from the plan is a call too: open it with `Departs from the "
+                  "plan:` and say what the plan said.",
+                  "Leave it out where an earlier block, or the packet's `Deviations` printed "
+                  "just above this block, already carries it.",
+                  "Outside the approved scope it is step 8.6, not a call.")
+
+    def test_it_says_what_a_call_is(self):
+        self.says(self.block(),
+                  "A call is a choice the plan did not make and that could have gone "
+                  "another way: a name, where a piece of logic sits, one shape picked over "
+                  "another, something added or left out, something no test would notice if "
+                  "it were otherwise.",
+                  "If you cannot say the other way, it is not a call.",
+                  "Leave out housekeeping, such as line endings and reruns, and praise of "
+                  "the work.")
+
+    def test_it_writes_nothing(self):
+        """The agent writes the file. A script that wrote the empty block
+        would leave a filled one and an empty one in it."""
+        for held in (None, AS_BUILT_ONE):
+            self.put("p.md", PHASED_PLAN)
+            if held is not None:
+                self.put("p.as-built.md", held)
+            before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+            r = self.ask("p.md", "--as-built")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in self.dir.iterdir()})
+
+    def test_it_needs_a_plan_file_it_can_read(self):
+        self.put("p.md", LANE_PLAN)
+        self.put("p.as-built.md", AS_BUILT_ONE)
+        for args, said in ((("--as-built",), "--as-built takes the plan's path"),
+                           (("-", "--as-built"), "--as-built takes the plan's path"),
+                           (("p.md", "extra.md", "--as-built"), "--as-built takes the plan's path"),
+                           (("missing.md", "--as-built"), "cannot read missing.md"),
+                           (("p.as-built.md", "--as-built"), "Pass the plan: `p.md`")):
+            r = self.ask(*args)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn(said, r.stdout)
+            self.assertNotIn("Judgment calls to review", r.stdout)
+
+    def test_a_file_of_blocks_it_cannot_read_is_not_an_empty_one(self):
+        """Read as empty, a file that is there would be answered with `Write
+        the block below`, numbered from 1, over the blocks it holds."""
+        self.put("p.md", LANE_PLAN)
+        (self.dir / "p.as-built.md").mkdir()
+        r = self.ask("p.md", "--as-built")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("cannot read p.as-built.md", r.stdout)
+        self.assertNotIn("Judgment calls to review", r.stdout)
+        (self.dir / "p.as-built.md").rmdir()
+        (self.dir / "p.as-built.md").write_bytes(AS_BUILT_ONE.encode("utf-16"))
+        r = self.ask("p.md", "--as-built")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("cannot read p.as-built.md", r.stdout)
+        self.assertNotIn("Judgment calls to review", r.stdout)
+
+    def test_a_trivial_declaration_has_no_block(self):
+        self.put("p.md", "Risk: trivial — typo in a log message. Skipping the plan gate." + NL)
+        r = self.ask("p.md", "--as-built")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("trivial-risk declaration", r.stdout)
+        self.assertNotIn("Judgment calls to review", r.stdout)
+
+
+# ------------------------------------------------------------------ the cases
+# The format's own example, read the way the spec-surface tests read it, and
+# what the gate prints of its `Behavior flow`. That print is the one the owner
+# approved, except that it is not wrapped: the gate prints the flow as the plan
+# writes it, and wraps nothing.
+FORMAT_FILE = (Path(__file__).resolve().parents[1] / "skills" / "ctdd-change"
+               / "references" / "plan-format.md")
+EXAMPLE = re.search(r"## Complete example.*?```markdown\n(.*?)```",
+                    FORMAT_FILE.read_text(encoding="utf-8"), re.S).group(1)
+CASES_HEAD = "Flow after change, with what the tests cover at each step"
+NOTHING_NEW = "   Newly covered: nothing. No new test names this step."
+NO_TEST = "   No test in this plan names this step."
+FLAT_LEAD = "No test in this plan names a step of the flow, so the cases are listed together."
+WALKS_LEAD = "The flow has more than one numbered walk, so the cases are listed together."
+UNNUMBERED_LEAD = ("The flow after the change has no numbered step, so the cases are listed "
+                   "together.")
+EX_CURRENT = [
+    "Behavior flow",
+    "The request is one straight path: validate the amount, move the state, publish the "
+    "event. The change loosens the validation and adds a guard against capturing the "
+    "released remainder; the state move and the event are otherwise untouched.",
+    "Current flow",
+    "1. The merchant calls `POST /payments/{id}/capture` with an amount.",
+    "2. The amount is accepted only when it equals the authorized amount exactly; anything "
+    "else is rejected with no state change.",
+    "3. On success the payment moves `AUTHORIZED` to `CAPTURED` and one `PaymentCaptured` "
+    "is published."]
+EX_STEP_1 = "1. (unchanged) The merchant calls `POST /payments/{id}/capture` with an amount."
+EX_STEP_2 = ("2. (changed from 2) Any amount in `0 < amount <= authorizedAmount` is now "
+             "accepted; before, only exact equality was.")
+EX_STEP_3 = ("3. (changed from 3) On success the remainder is released — its hold lifetime is "
+             "the BLOCKING question — and the one `PaymentCaptured` now carries both amounts.")
+EX_STEP_4 = ("4. (new) A later capture, including of the released remainder, returns `409` "
+             "with no state change and no second event.")
+EX_FULL = "   - A capture of the full authorized amount is accepted."
+EX_ZERO = "   - A capture of zero is rejected."
+EX_NEGATIVE = "   - A negative amount is rejected."
+EX_ABOVE = "   - A capture above the authorized amount is rejected."
+EX_PINS_2 = [EX_FULL, EX_ZERO, EX_NEGATIVE, EX_ABOVE]
+EX_CENT = "   - A capture of one cent, the smallest amount above zero, is accepted."
+EX_CENT_BELOW = "   - A capture one cent below the authorized amount is accepted."
+EX_PARTIAL = ("   - A capture of `87.50` against an authorization of `100.00` is accepted: the "
+              "call returns `200` and exactly one `PaymentCaptured` is published.")
+EX_RECAPTURE = ("   - A second capture on a payment whose remainder was released is refused "
+                "with `409`, and no second `PaymentCaptured` is published.")
+EX_QUIET = "Step 1 does not change. No test in this plan names step 1."
+EX_ADJACENT = ["Unchanged adjacent paths",
+               "- Zero, negative, and over-authorized amounts stay rejected; full capture at "
+               "the exact amount stays accepted."]
+EX_GATE_FLOW = (EX_CURRENT + ["", CASES_HEAD, ""]
+                + [EX_STEP_2, "   Covered before:"] + EX_PINS_2
+                + ["   Newly covered:", EX_CENT, EX_CENT_BELOW, ""]
+                + [EX_STEP_3, "   Newly covered:", EX_PARTIAL, ""]
+                + [EX_STEP_4, "   Newly covered:", EX_RECAPTURE, ""]
+                + [EX_QUIET, ""] + EX_ADJACENT)
+# What the gate printed of the same section before 0.63.0, and still prints
+# wherever the cases are listed together.
+EX_TODAY = (EX_CURRENT + ["Flow after change", EX_STEP_1, EX_STEP_2, EX_STEP_3, EX_STEP_4]
+            + EX_ADJACENT)
+# Every case of the example, in the order a flat list gives them.
+EX_FLAT = (["What the tests cover", "   Covered before:"] + EX_PINS_2
+           + ["   Newly covered:", EX_PARTIAL, EX_CENT, EX_CENT_BELOW, EX_RECAPTURE])
+# A small plan: no new behavior, so no `Behavior flow`, and one pin.
+SMALL_PLAN = FULL_PLAN.replace(STRUCTURE_LINES, "").replace(
+    "Behavior flow:" + NL + "Current flow:" + NL + "1. capture requires amount == authorized"
+    + NL + "Flow after change:" + NL + "1. (changed) capture accepts 0 < amount <= authorized"
+    + NL, "").replace(
+    "New-behavior tests — must be observed failing first:" + NL + "- t",
+    "New-behavior tests: none — pure refactor").replace(
+    "Preservation pins — must pass before and after: none",
+    "Preservation pins — must pass before and after:" + NL + "- p" + NL
+    + "  - covers: a capture of the full authorized amount is accepted.")
+
+
+def more_line(n, path="<plan-path>"):
+    if n == 1:
+        return (f"1 more case covers a step or path that does not change: "
+                f"`check-plan.py {path} --cases` lists it.")
+    return (f"{n} more cases cover steps and paths that do not change: "
+            f"`check-plan.py {path} --cases` lists them.")
+
+
+def flow_of(plan, covers, value):
+    """`plan` with the `flow:` line of the test whose `covers:` opens with
+    `covers` written as `- flow: <value>`, or taken out when `value` is None."""
+    m = re.search(r"(  - covers: " + re.escape(covers) + r"[^\n]*\n)  - flow:[^\n]*\n", plan)
+    assert m, "no test covers " + covers
+    line = "" if value is None else "  - flow: " + value + NL
+    return plan[:m.start()] + m.group(1) + line + plan[m.end():]
+
+
+def covers_removed(plan, covers):
+    m = re.search(r"  - covers: " + re.escape(covers) + r"[^\n]*\n", plan)
+    assert m, "no test covers " + covers
+    return plan[:m.start()] + plan[m.end():]
+
+
+def without(lines, *gone):
+    return [l for l in lines if l not in gone]
+
+
+class FlowCasesTests(unittest.TestCase):
+    """The gate prints `Flow after change` with, under each step that changes,
+    what its tests covered before and what they newly cover. A reviewer who
+    knows the domain reads the gate to decide whether a case is missing, and
+    the flow and the test counts were printed apart. From 0.63.0 each test
+    names its step (`- flow: 3.` or `- flow: adjacent.`) and says what it
+    covers in plain words (`- covers:`). Whole lines are asserted, and mostly
+    whole prints: a fragment can stay true while the sentence around it says
+    the opposite."""
+
+    START = GatePresentationTests.START
+    END = GatePresentationTests.END
+
+    def lines(self, r):
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn(self.START, r.stdout, r.stdout)
+        return r.stdout[r.stdout.index(self.START) + len(self.START):
+                        r.stdout.index(self.END)].split(NL)
+
+    def flow(self, plan):
+        """The `Behavior flow` part of the gate block, as its lines."""
+        lines = self.lines(run(plan, ["--gate"]))
+        start = next(i for i, l in enumerate(lines) if l.startswith("Behavior flow"))
+        end = next(i for i in range(start, len(lines)) if lines[i].startswith("Known gaps"))
+        part = lines[start:end]
+        while part and not part[-1].strip():
+            part.pop()
+        return part
+
+    def before_tests_by_file(self, plan, first):
+        """The lines from `first` to `Tests by file:`, both included."""
+        lines = self.lines(run(plan, ["--gate"]))
+        self.assertIn(first, lines)
+        return lines[lines.index(first):lines.index("Tests by file:") + 1]
+
+    def test_lane_detail_reads_a_flow_line_as_it_reads_covers(self):
+        spec = importlib.util.spec_from_file_location("cp_flow", SCRIPT)
+        cp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cp)
+        new = cp.lane_detail(EXAMPLE, "new-behavior")
+        self.assertEqual("3.", new["capture_succeeds_when_amount_is_below_authorized"]["flow"])
+        self.assertEqual("2.", cp.lane_detail(EXAMPLE, "preservation")[
+            "capture_fails_when_amount_is_zero"]["flow"])
+        # A field after it is still its own field.
+        self.assertEqual("`tests/payments/CaptureTests.cs`.",
+                         new["capture_succeeds_when_amount_is_below_authorized"]["path"])
+
+    def test_the_gate_prints_the_flow_with_the_cases_under_each_step_that_changes(self):
+        self.assertEqual(EX_GATE_FLOW, self.flow(EXAMPLE))
+
+    def test_a_step_that_does_not_change_is_counted_and_the_count_says_where_to_look(self):
+        one = flow_of(EXAMPLE, "a capture of zero", "1.")
+        expected = without(EX_GATE_FLOW, EX_ZERO)
+        expected[expected.index(EX_QUIET)] = "Step 1 does not change. Covered: step 1 by 1 test."
+        self.assertEqual(expected + ["", more_line(1)], self.flow(one))
+        # Step 3 marked unchanged as well, named by one pin and by no new test.
+        quiet_3 = flow_of(flow_of(EXAMPLE, "a capture of `87.50`", "2."),
+                          "a capture above", "3.").replace(
+            "3. (changed from 3) On success", "3. (unchanged) On success")
+        head = EX_CURRENT + ["", CASES_HEAD, ""]
+        new_2 = ["   Newly covered:", EX_PARTIAL, EX_CENT, EX_CENT_BELOW, ""]
+        step_4 = [EX_STEP_4, "   Newly covered:", EX_RECAPTURE, ""]
+        # Two steps, one with two pins and one with one.
+        two = flow_of(flow_of(quiet_3, "a capture of zero", "1."), "a negative amount", "1.")
+        self.assertEqual(head + [EX_STEP_2, "   Covered before:", EX_FULL] + new_2 + step_4
+                         + ["Steps 1, 3 do not change. Covered: step 1 by 2 tests; step 3 by 1 "
+                            "test.", ""] + EX_ADJACENT + ["", more_line(3)], self.flow(two))
+        # One step with a pin and one with none.
+        self.assertEqual(head + [EX_STEP_2, "   Covered before:", EX_FULL, EX_ZERO, EX_NEGATIVE]
+                         + new_2 + step_4
+                         + ["Steps 1, 3 do not change. Covered: step 3 by 1 test. No test in "
+                            "this plan names step 1.", ""] + EX_ADJACENT + ["", more_line(1)],
+                         self.flow(quiet_3))
+
+    def test_the_count_names_the_plan_it_was_read_from(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(d), True)
+        (d / "p.md").write_text(flow_of(EXAMPLE, "a capture of zero", "1."), encoding="utf-8")
+        env = dict(os.environ)
+        for var in ("CTDD_LAYERS", "CTDD_HARNESSES", "CLAUDE_PROJECT_DIR"):
+            env.pop(var, None)
+        r = subprocess.run([sys.executable, SCRIPT, "p.md", "--gate"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=30,
+                           env=env, cwd=str(d))
+        self.assertIn(more_line(1, "p.md"), self.lines(r))
+
+    def test_tests_on_the_adjacent_paths_are_counted_after_them(self):
+        one = flow_of(EXAMPLE, "a capture of zero", "adjacent.")
+        self.assertEqual(without(EX_GATE_FLOW, EX_ZERO)
+                         + ["Beside the flow, 1 test covers the unchanged adjacent paths.",
+                            "", more_line(1)], self.flow(one))
+        two = flow_of(one, "a negative amount", "adjacent.")
+        self.assertEqual(without(EX_GATE_FLOW, EX_ZERO, EX_NEGATIVE)
+                         + ["Beside the flow, 2 tests cover the unchanged adjacent paths.",
+                            "", more_line(2)], self.flow(two))
+        # Counted together with the tests of a step that does not change.
+        both = flow_of(one, "a negative amount", "1.")
+        expected = without(EX_GATE_FLOW, EX_ZERO, EX_NEGATIVE)
+        expected[expected.index(EX_QUIET)] = "Step 1 does not change. Covered: step 1 by 1 test."
+        self.assertEqual(expected + ["Beside the flow, 1 test covers the unchanged adjacent "
+                                     "paths.", "", more_line(2)], self.flow(both))
+
+    def test_a_new_test_is_listed_wherever_it_is_named_and_only_pins_are_counted(self):
+        """A new test must fail before the change, so one that names a step
+        marked unchanged, or the adjacent paths, says that something changes
+        there after all. The reviewer is shown it: only pins are counted."""
+        head = EX_CURRENT + ["", CASES_HEAD, ""]
+        step_2 = ([EX_STEP_2, "   Covered before:"] + EX_PINS_2
+                  + ["   Newly covered:", EX_CENT, EX_CENT_BELOW, ""])
+        less_zero = [EX_STEP_2, "   Covered before:", EX_FULL, EX_NEGATIVE, EX_ABOVE,
+                     "   Newly covered:", EX_CENT, EX_CENT_BELOW, ""]
+        step_3 = [EX_STEP_3, "   Newly covered:", EX_PARTIAL, ""]
+        step_4 = [EX_STEP_4, NOTHING_NEW, ""]
+        # A step marked unchanged that a new test names prints with its cases.
+        at_1 = flow_of(EXAMPLE, "a second capture on", "1.")
+        self.assertEqual(head + [EX_STEP_1, "   Newly covered:", EX_RECAPTURE, ""]
+                         + step_2 + step_3 + step_4 + EX_ADJACENT, self.flow(at_1))
+        # Its pins print with it, and none of them is counted.
+        with_pin = flow_of(at_1, "a capture of zero", "1.")
+        self.assertEqual(head + [EX_STEP_1, "   Covered before:", EX_ZERO,
+                                 "   Newly covered:", EX_RECAPTURE, ""]
+                         + less_zero + step_3 + step_4 + EX_ADJACENT, self.flow(with_pin))
+        # A new test on the adjacent paths is listed under their count, and
+        # the pin beside it is still counted.
+        beside = flow_of(flow_of(EXAMPLE, "a second capture on", "adjacent."),
+                         "a capture of zero", "adjacent.")
+        self.assertEqual(head + less_zero + step_3 + step_4 + [EX_QUIET, ""] + EX_ADJACENT
+                         + ["Beside the flow, 2 tests cover the unchanged adjacent paths.",
+                            "   Newly covered:", EX_RECAPTURE, "", more_line(1)],
+                         self.flow(beside))
+        # With no pin beside it, nothing is left to count.
+        alone = flow_of(EXAMPLE, "a second capture on", "adjacent.")
+        self.assertEqual(head + step_2 + step_3 + step_4 + [EX_QUIET, ""] + EX_ADJACENT
+                         + ["Beside the flow, 1 test covers the unchanged adjacent paths.",
+                            "   Newly covered:", EX_RECAPTURE], self.flow(alone))
+
+    def test_a_removed_step_prints_bare_and_a_test_naming_it_is_named_apart(self):
+        removed = EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL
+                                  + "5. (removed) Exact equality is no longer required." + NL)
+        removed = flow_of(removed, "a capture of zero", "5.")
+        expected = without(EX_GATE_FLOW, EX_ZERO)
+        at = expected.index(EX_QUIET)
+        expected[at:at] = ["5. (removed) Exact equality is no longer required.", ""]
+        self.assertEqual(expected + ["", "Named for no step of the flow:",
+                                     "   - A capture of zero is rejected. (names step 5, which "
+                                     "the change removes)"], self.flow(removed))
+
+    def test_a_test_naming_no_step_is_named_apart_with_its_reason(self):
+        plan = flow_of(EXAMPLE, "a capture of the full", "")
+        plan = flow_of(plan, "a capture of zero", "7.")
+        plan = flow_of(plan, "a negative amount", "step 2.")
+        plan = flow_of(plan, "a capture above", None)
+        expected = without(EX_GATE_FLOW, "   Covered before:", *EX_PINS_2)
+        self.assertEqual(expected + [
+            "", "Named for no step of the flow:",
+            "   - A capture of the full authorized amount is accepted. (no `flow:` line)",
+            "   - A capture of zero is rejected. (names `7`, which is no step of the flow)",
+            "   - A negative amount is rejected. (names `step 2`, which is no step of the flow)",
+            "   - A capture above the authorized amount is rejected. (no `flow:` line)"],
+            self.flow(plan))
+        # From both lanes: the new tests first, then the pins.
+        plan = flow_of(flow_of(EXAMPLE, "a capture of zero", "7."), "a capture of one cent,",
+                       None)
+        self.assertEqual(without(EX_GATE_FLOW, EX_ZERO, EX_CENT) + [
+            "", "Named for no step of the flow:",
+            EX_CENT + " (no `flow:` line)",
+            EX_ZERO + " (names `7`, which is no step of the flow)"], self.flow(plan))
+
+    def test_a_test_with_no_covers_line_prints_as_its_name(self):
+        plan = covers_removed(EXAMPLE, "a capture of one cent,")
+        expected = list(EX_GATE_FLOW)
+        expected[expected.index(EX_CENT)] = ("   - `capture_succeeds_when_amount_is_one_cent` "
+                                             "(no `covers:` line)")
+        self.assertEqual(expected, self.flow(plan))
+        plan = covers_removed(flow_of(EXAMPLE, "a capture of one cent,", None),
+                              "a capture of one cent,")
+        self.assertEqual(without(EX_GATE_FLOW, EX_CENT) + [
+            "", "Named for no step of the flow:",
+            "   - `capture_succeeds_when_amount_is_one_cent` (no `covers:` line) "
+            "(no `flow:` line)"], self.flow(plan))
+
+    def test_a_flow_value_is_read_without_its_period_marks_or_case(self):
+        for value in ("2", "2.", "`2`", "`2`.", "**2.**", "_2_.", " 2 ."):
+            with self.subTest(value):
+                self.assertEqual(EX_GATE_FLOW,
+                                 self.flow(flow_of(EXAMPLE, "a capture of zero", value)))
+        for value in ("adjacent", "Adjacent.", "`ADJACENT`", "**adjacent**."):
+            with self.subTest(value):
+                self.assertEqual(without(EX_GATE_FLOW, EX_ZERO)
+                                 + ["Beside the flow, 1 test covers the unchanged adjacent "
+                                    "paths.", "", more_line(1)],
+                                 self.flow(flow_of(EXAMPLE, "a capture of zero", value)))
+
+    def test_a_step_no_new_test_names_says_so(self):
+        plan = flow_of(EXAMPLE, "a second capture on", "3.")
+        expected = list(EX_GATE_FLOW)
+        at = expected.index(EX_STEP_4)
+        self.assertEqual([EX_STEP_4, "   Newly covered:", EX_RECAPTURE, ""],
+                         expected[at:at + 4])
+        expected[at:at + 4] = [EX_STEP_4, NOTHING_NEW, ""]
+        expected.insert(expected.index(EX_PARTIAL) + 1, EX_RECAPTURE)
+        self.assertEqual(expected, self.flow(plan))
+        # A step with only the tests it had before.
+        plan = flow_of(flow_of(EXAMPLE, "a capture of one cent,", "3."),
+                       "a capture one cent below", "3.")
+        expected = list(EX_GATE_FLOW)
+        at = expected.index(EX_STEP_2)
+        self.assertEqual([EX_STEP_2, "   Covered before:"] + EX_PINS_2
+                         + ["   Newly covered:", EX_CENT, EX_CENT_BELOW, ""],
+                         expected[at:at + 10])
+        expected[at:at + 10] = [EX_STEP_2, "   Covered before:"] + EX_PINS_2 + [NOTHING_NEW, ""]
+        at = expected.index(EX_PARTIAL) + 1
+        expected[at:at] = [EX_CENT, EX_CENT_BELOW]
+        self.assertEqual(expected, self.flow(plan))
+
+    def test_only_a_step_marked_unchanged_goes_unprinted(self):
+        self.assertEqual(EX_GATE_FLOW, self.flow(EXAMPLE.replace("1. (unchanged)",
+                                                                 "1. (Unchanged)")))
+        # A step with no mark at all is printed, and so is the text the plan
+        # gives it.
+        unmarked = "1. The merchant calls `POST /payments/{id}/capture` with an amount."
+        expected = without(EX_GATE_FLOW, EX_QUIET)
+        at = expected.index(EX_ADJACENT[0])
+        self.assertEqual(["", ""], expected[at - 2:at])
+        del expected[at - 1]
+        at = expected.index(EX_STEP_2)
+        expected[at:at] = [unmarked, NOTHING_NEW, ""]
+        self.assertEqual(expected, self.flow(EXAMPLE.replace(EX_STEP_1, unmarked)))
+
+    def test_a_mark_with_words_after_it_is_read_by_the_word_that_opens_it(self):
+        """Existing plans write a mark with words after it, `(unchanged from
+        1)` or `(unchanged, <why>)`, as well as bare. The word that opens the
+        bracket is the mark, and a longer word is not."""
+        for mark in ("(unchanged from 1)", "(unchanged, the route stays as it is)",
+                     "(Unchanged from 1)"):
+            with self.subTest(mark):
+                self.assertEqual(EX_GATE_FLOW,
+                                 self.flow(EXAMPLE.replace("1. (unchanged)", "1. " + mark)))
+        for mark in ("(unchangeable)", "(unchangedness)"):
+            with self.subTest(mark):
+                step = EX_STEP_1.replace("(unchanged)", mark)
+                expected = without(EX_GATE_FLOW, EX_QUIET)
+                at = expected.index(EX_ADJACENT[0])
+                self.assertEqual(["", ""], expected[at - 2:at])
+                del expected[at - 1]
+                at = expected.index(EX_STEP_2)
+                expected[at:at] = [step, NOTHING_NEW, ""]
+                self.assertEqual(expected, self.flow(EXAMPLE.replace(EX_STEP_1, step)))
+        for mark in ("(removed, folded into step 2)", "(removed from 2)", "(REMOVED from 2)"):
+            with self.subTest(mark):
+                step = "5. " + mark + " Exact equality is no longer required."
+                plan = flow_of(EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + step + NL),
+                               "a capture of zero", "5.")
+                expected = without(EX_GATE_FLOW, EX_ZERO)
+                at = expected.index(EX_QUIET)
+                expected[at:at] = [step, ""]
+                self.assertEqual(expected + ["", "Named for no step of the flow:",
+                                             EX_ZERO + " (names step 5, which the change "
+                                             "removes)"], self.flow(plan))
+        step = "5. (removedness) Exact equality is no longer required."
+        plan = flow_of(EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + step + NL),
+                       "a capture of zero", "5.")
+        expected = without(EX_GATE_FLOW, EX_ZERO)
+        at = expected.index(EX_QUIET)
+        expected[at:at] = [step, "   Covered before:", EX_ZERO, NOTHING_NEW, ""]
+        self.assertEqual(expected, self.flow(plan))
+
+    def test_a_line_between_the_steps_prints_where_the_plan_has_it(self):
+        plan = EXAMPLE.replace(EX_STEP_3 + NL, "When the capture succeeds:" + NL + EX_STEP_3 + NL)
+        expected = list(EX_GATE_FLOW)
+        expected.insert(expected.index(EX_STEP_3), "When the capture succeeds:")
+        self.assertEqual(expected, self.flow(plan))
+        # An indented line goes with its step, above the step's cases.
+        plan = EXAMPLE.replace(EX_STEP_2 + NL, EX_STEP_2 + NL
+                               + "   The rule is checked before the payment is loaded." + NL)
+        expected = list(EX_GATE_FLOW)
+        expected.insert(expected.index(EX_STEP_2) + 1,
+                        "   The rule is checked before the payment is loaded.")
+        self.assertEqual(expected, self.flow(plan))
+        # So does an indented numbered line: a step is numbered at the start
+        # of its line, and a list under a step is part of it.
+        nested = ["   1. The remainder's hold is released.",
+                  "   2. The event carries both amounts."]
+        plan = EXAMPLE.replace(EX_STEP_3 + NL, NL.join([EX_STEP_3] + nested) + NL)
+        expected = list(EX_GATE_FLOW)
+        at = expected.index(EX_STEP_3) + 1
+        expected[at:at] = nested
+        self.assertEqual(expected, self.flow(plan))
+
+    def test_a_flow_after_change_with_no_numbered_step_lists_the_cases_together(self):
+        """Its tests may still carry `flow:` lines; there is no step to put
+        them under, so the gate prints the flow as the plan has it, and the
+        line before the list says why, without saying the tests name no step."""
+        steps = NL.join([EX_STEP_1, EX_STEP_2, EX_STEP_3, EX_STEP_4]) + NL
+        self.assertIn("Flow after change" + NL + steps, EXAMPLE)
+        none = EXAMPLE.replace("Flow after change" + NL + steps,
+                               "Flow after change: none — the capture route is removed." + NL)
+        self.assertEqual(EX_CURRENT + ["Flow after change: none — the capture route is "
+                                       "removed."] + EX_ADJACENT, self.flow(none))
+        self.assertEqual([UNNUMBERED_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(none, UNNUMBERED_LEAD))
+        bracket = [s.replace(". (", ") (", 1) for s in (EX_STEP_1, EX_STEP_2, EX_STEP_3,
+                                                        EX_STEP_4)]
+        written = EXAMPLE.replace(steps, NL.join(bracket) + NL)
+        self.assertEqual(EX_CURRENT + ["Flow after change"] + bracket + EX_ADJACENT,
+                         self.flow(written))
+        self.assertEqual([UNNUMBERED_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(written, UNNUMBERED_LEAD))
+        # Where the tests carry no `flow:` line either, that is what is said.
+        plain = re.sub(r"  - flow: [^\n]*\n", "", written)
+        self.assertNotIn("- flow:", plain)
+        self.assertEqual([FLAT_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(plain, FLAT_LEAD))
+
+    def test_a_current_flow_written_after_the_change_prints_where_the_plan_has_it(self):
+        current = EX_CURRENT[2:]
+        swapped = EXAMPLE.replace(NL.join(current) + NL, "", 1).replace(
+            EX_ADJACENT[0], NL.join(current) + NL + EX_ADJACENT[0], 1)
+        self.assertEqual(EX_CURRENT[:2] + EX_GATE_FLOW[len(EX_CURRENT):-2] + current
+                         + EX_ADJACENT, self.flow(swapped))
+
+    def test_a_flow_with_more_than_one_walk_lists_the_cases_together(self):
+        """A `flow:` line names a step by its number, and a flow whose numbers
+        start again, or that has a second `Flow after change`, cannot be read
+        by it without putting a case under a step it does not cover."""
+        refund = "1. (new) The merchant calls `POST /payments/{id}/refund`."
+        again = EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + "For a refund:" + NL
+                                + refund + NL)
+        today = list(EX_TODAY)
+        today[today.index(EX_STEP_4) + 1:today.index(EX_STEP_4) + 1] = ["For a refund:", refund]
+        self.assertEqual(today, self.flow(again))
+        self.assertEqual([WALKS_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(again, WALKS_LEAD))
+        second = EXAMPLE.replace(EX_ADJACENT[0], "Flow after change, refund" + NL
+                                 + "5. (new) A refund is accepted." + NL + EX_ADJACENT[0])
+        today = list(EX_TODAY)
+        today[today.index(EX_STEP_4) + 1:today.index(EX_STEP_4) + 1] = [
+            "Flow after change, refund", "5. (new) A refund is accepted."]
+        self.assertEqual(today, self.flow(second))
+        self.assertEqual([WALKS_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(second, WALKS_LEAD))
+
+    def test_a_plan_whose_tests_name_no_step_lists_its_cases_together(self):
+        plain = re.sub(r"  - flow: [^\n]*\n", "", EXAMPLE)
+        self.assertNotIn("- flow:", plain)
+        self.assertEqual(EX_TODAY, self.flow(plain))
+        lines = self.lines(run(plain, ["--gate"]))
+        at = lines.index(FLAT_LEAD)
+        self.assertEqual(["- Configuration: none.", ""], lines[at - 2:at])
+        self.assertEqual([FLAT_LEAD] + EX_FLAT + ["", "Tests by file:"],
+                         self.before_tests_by_file(plain, FLAT_LEAD))
+        # The fixtures every other gate test reads: a flow, and a test that
+        # names no step of it.
+        self.assertEqual([FLAT_LEAD, "What the tests cover", "   Newly covered:",
+                          "   - `t` (no `covers:` line)", "", "Tests by file:"],
+                         self.before_tests_by_file(FULL_PLAN, FLAT_LEAD))
+        self.assertEqual([FLAT_LEAD, "What the tests cover", "   Newly covered:",
+                          "   - A `note` of 501 characters is rejected with `400`; 500 pass.",
+                          "", "Tests by file:"],
+                         self.before_tests_by_file(LANE_PLAN, FLAT_LEAD))
+
+    def test_a_small_plan_lists_its_cases_with_no_flow(self):
+        lines = self.lines(run(SMALL_PLAN, ["--gate"]))
+        self.assertFalse([l for l in lines if l.startswith("Behavior flow")])
+        self.assertNotIn(FLAT_LEAD, lines)
+        self.assertEqual(["What the tests cover", "   Covered before:",
+                          "   - A capture of the full authorized amount is accepted.", "",
+                          "Tests by file:"],
+                         self.before_tests_by_file(SMALL_PLAN, "What the tests cover"))
+
+
+class CasesModeTests(unittest.TestCase):
+    """`--cases` lists every case the gate counts without listing: every step
+    of `Flow after change` with both groups in full, the cases on the adjacent
+    paths, and the tests named for no step. It reads the plan and writes
+    nothing, and takes its arguments the way `--as-built` does."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+
+    def ask(self, *args):
+        env = dict(os.environ)
+        for var in ("CTDD_LAYERS", "CTDD_HARNESSES", "CLAUDE_PROJECT_DIR"):
+            env.pop(var, None)
+        return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=60,
+                              env=env, cwd=str(self.dir))
+
+    def cases(self, plan):
+        (self.dir / "p.md").write_text(plan, encoding="utf-8", newline=NL)
+        r = self.ask("p.md", "--cases")
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        return r.stdout.rstrip(NL).split(NL)
+
+    HEADER = ["check-plan: cases. What the tests in p.md cover.", ""]
+    # The example's steps 2 to 4 as `--cases` prints them.
+    AFTER_1 = ([EX_STEP_2, "   Covered before:"] + EX_PINS_2
+               + ["   Newly covered:", EX_CENT, EX_CENT_BELOW, "",
+                  EX_STEP_3, "   Newly covered:", EX_PARTIAL, "",
+                  EX_STEP_4, "   Newly covered:", EX_RECAPTURE])
+
+    def test_every_step_is_printed_with_its_cases(self):
+        self.assertEqual(self.HEADER + [CASES_HEAD, "", EX_STEP_1, NO_TEST, ""] + self.AFTER_1,
+                         self.cases(EXAMPLE))
+
+    def test_a_step_that_does_not_change_says_which_tests_name_it(self):
+        """No new test is expected under a step that does not change, so
+        nothing is said to be missing there. A step that changes keeps the
+        line that says no new test names it."""
+        for mark in ("(unchanged from 1)", "(unchanged, the route stays as it is)"):
+            with self.subTest(mark):
+                step = EX_STEP_1.replace("(unchanged)", mark)
+                self.assertEqual(self.HEADER + [CASES_HEAD, "", step, NO_TEST, ""]
+                                 + self.AFTER_1,
+                                 self.cases(EXAMPLE.replace(EX_STEP_1, step)))
+        for mark in ("(unchangeable)", "(unchangedness)"):
+            with self.subTest(mark):
+                step = EX_STEP_1.replace("(unchanged)", mark)
+                self.assertEqual(self.HEADER + [CASES_HEAD, "", step, NOTHING_NEW, ""]
+                                 + self.AFTER_1,
+                                 self.cases(EXAMPLE.replace(EX_STEP_1, step)))
+        plan = flow_of(flow_of(EXAMPLE, "a capture of zero", "1."), "a second capture on", "1.")
+        self.assertEqual(self.HEADER + [
+            CASES_HEAD, "",
+            EX_STEP_1, "   Covered before:", EX_ZERO, "   Newly covered:", EX_RECAPTURE, "",
+            EX_STEP_2, "   Covered before:", EX_FULL, EX_NEGATIVE, EX_ABOVE,
+            "   Newly covered:", EX_CENT, EX_CENT_BELOW, "",
+            EX_STEP_3, "   Newly covered:", EX_PARTIAL, "",
+            EX_STEP_4, NOTHING_NEW], self.cases(plan))
+        for mark in ("(removed, folded into step 2)", "(removed from 2)"):
+            with self.subTest(mark):
+                step = "5. " + mark + " Exact equality is no longer required."
+                plan = EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + step + NL)
+                self.assertEqual(self.HEADER + [CASES_HEAD, "", EX_STEP_1, NO_TEST, ""]
+                                 + self.AFTER_1 + ["", step], self.cases(plan))
+        step = "5. (removedness) Exact equality is no longer required."
+        plan = EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + step + NL)
+        self.assertEqual(self.HEADER + [CASES_HEAD, "", EX_STEP_1, NO_TEST, ""]
+                         + self.AFTER_1 + ["", step, NOTHING_NEW], self.cases(plan))
+
+    def test_what_the_gate_counts_is_listed(self):
+        plan = flow_of(EXAMPLE, "a capture of zero", "1.")
+        plan = flow_of(plan, "a negative amount", "adjacent.")
+        plan = flow_of(plan, "a capture above", "7.")
+        plan = plan.replace(EX_STEP_4 + NL, EX_STEP_4 + NL
+                            + "5. (removed) Exact equality is no longer required." + NL)
+        self.assertEqual(self.HEADER + [
+            CASES_HEAD, "",
+            EX_STEP_1, "   Covered before:", EX_ZERO, "",
+            EX_STEP_2, "   Covered before:", EX_FULL,
+            "   Newly covered:", EX_CENT, EX_CENT_BELOW, "",
+            EX_STEP_3, "   Newly covered:", EX_PARTIAL, "",
+            EX_STEP_4, "   Newly covered:", EX_RECAPTURE, "",
+            "5. (removed) Exact equality is no longer required.", "",
+            "Beside the flow, on the unchanged adjacent paths:",
+            "   Covered before:", EX_NEGATIVE, "",
+            "Named for no step of the flow:",
+            "   - A capture above the authorized amount is rejected. (names `7`, which is no "
+            "step of the flow)"], self.cases(plan))
+
+    def test_a_plan_without_steps_to_name_gets_one_list(self):
+        self.assertEqual(self.HEADER + ["What the tests cover", "   Covered before:",
+                                        "   - A capture of the full authorized amount is "
+                                        "accepted."], self.cases(SMALL_PLAN))
+        plain = re.sub(r"  - flow: [^\n]*\n", "", EXAMPLE)
+        self.assertEqual(self.HEADER + [FLAT_LEAD] + EX_FLAT, self.cases(plain))
+        again = EXAMPLE.replace(EX_STEP_4 + NL, EX_STEP_4 + NL + "For a refund:" + NL
+                                + "1. (new) The merchant calls `POST /payments/{id}/refund`."
+                                + NL)
+        self.assertEqual(self.HEADER + [WALKS_LEAD] + EX_FLAT, self.cases(again))
+
+    def test_a_plan_that_names_no_test_says_so(self):
+        none = FULL_PLAN.replace("New-behavior tests — must be observed failing first:" + NL
+                                 + "- t" + NL, "New-behavior tests: none — refactor" + NL)
+        self.assertEqual(["check-plan: cases. p.md names no test, so there is no case to "
+                          "list."], self.cases(none))
+
+    def test_it_takes_the_plan_and_nothing_else(self):
+        (self.dir / "p.md").write_text(EXAMPLE, encoding="utf-8", newline=NL)
+        usage = ("check-plan: --cases takes the plan's path and nothing else: "
+                 "`check-plan.py <plan-path> --cases`. It reads the plan and writes nothing.")
+        for args, said in ((("--cases",), usage),
+                           (("-", "--cases"), usage),
+                           (("p.md", "extra.md", "--cases"), usage),
+                           (("missing.md", "--cases"), "check-plan: --cases cannot read "
+                                                       "missing.md.")):
+            with self.subTest(args):
+                r = self.ask(*args)
+                self.assertEqual(2, r.returncode, r.stdout)
+                self.assertEqual([said], r.stdout.rstrip(NL).split(NL))
+        (self.dir / "folder.md").mkdir()
+        r = self.ask("folder.md", "--cases")
+        self.assertEqual(2, r.returncode, r.stdout)
+        self.assertEqual(["check-plan: --cases cannot read folder.md."],
+                         r.stdout.rstrip(NL).split(NL))
+
+    def test_a_trivial_declaration_has_no_cases(self):
+        (self.dir / "p.md").write_text("Risk: trivial — typo in a log message. Skipping the "
+                                       "plan gate." + NL, encoding="utf-8")
+        r = self.ask("p.md", "--cases")
+        self.assertEqual(2, r.returncode, r.stdout)
+        self.assertEqual(["check-plan: --cases has nothing to list for a trivial-risk "
+                          "declaration: it names no test."], r.stdout.rstrip(NL).split(NL))
+
+    def test_it_writes_nothing(self):
+        (self.dir / "p.md").write_text(EXAMPLE, encoding="utf-8", newline=NL)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        r = self.ask("p.md", "--cases")
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.dir.iterdir()})
 
 
 if __name__ == "__main__":

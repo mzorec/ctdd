@@ -45,9 +45,9 @@ SOURCES = {
                "After a resume, the next compaction keeps only the skills invoked again "
                "since the resume."),
 }
-# Files `check-plan.py --gate` and a saved packet leave beside a plan. They end
-# in `.md` and are not plans.
-NOT_PLANS = (".gate-shown.md", ".gate-base.md", ".packet.md")
+# Files `check-plan.py --gate`, a saved packet and the blocks `--as-built` asks
+# for leave beside a plan. They end in `.md` and are not plans.
+NOT_PLANS = (".gate-shown.md", ".gate-base.md", ".packet.md", ".as-built.md")
 LIMIT = 1500    # characters of note; the harness cuts a hook's context at 10,000
 
 _COMMAND = re.compile(r"<command-name>/?(?:ctdd:)?ctdd-change</command-name>")

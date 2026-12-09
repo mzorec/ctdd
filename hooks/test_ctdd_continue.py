@@ -13,6 +13,12 @@ Why the hook exists: the workflow stops for the human at a closed list of
 moments, and nothing held an agent to that list. The payload below is the one
 a real session handed a stop hook on 2026-11-25, and a block there did
 continue the turn.
+
+Why half of these tests exist: 0.61.0 blocked after any turn that had done
+work, and an independent review the day it shipped showed it sending an agent
+back to the plan after the human had said to stop. The shapes of what a human
+gives a session, a queued message, a refusal, an answer to a question tool,
+were counted in real transcripts before the hook was rewritten around them.
 """
 
 import importlib.util
@@ -43,10 +49,15 @@ F = R.F
 SKIP = F.NEXT_PLAN.replace("red pause: pause", "red pause: skip")
 PHASED = F.NEXT_PLAN.replace("red pause: pause", "red pause: phased")
 MARK = "CTDD: this change stops only at"
+REPORT = "The pins are written."
 
 
-def human(text="go on"):
-    return R.said(text)
+def human(text="go on", origin="human"):
+    """A message the human typed. The harness marks whose a user record is."""
+    record = R.said(text)
+    if origin:
+        record["origin"] = {"kind": origin}
+    return record
 
 
 def agent(text):
@@ -65,6 +76,38 @@ def feedback(text):
     return record
 
 
+def queued(text, origin="human", mode="prompt", meta=False):
+    """A message that arrived while the agent was working. The harness records
+    it as an attachment, and writes no user record for it."""
+    record = {"type": "attachment", "attachment": {
+        "type": "queued_command", "commandMode": mode, "prompt": text,
+        "origin": {"kind": origin}, "delivery_id": "d1", "source_uuid": "s1"}}
+    if meta:
+        record["attachment"]["isMeta"] = True
+    return record
+
+
+def result(text, error=False, also=None):
+    """A tool's result, which arrives as a user record."""
+    content = [{"type": "tool_result", "tool_use_id": "toolu_02", "content": text,
+                "is_error": error}]
+    if also:
+        content.append({"type": "text", "text": also})
+    return {"type": "user", "message": {"role": "user", "content": content}}
+
+
+REFUSAL = ("The user doesn't want to proceed with this tool use. The tool use was rejected "
+           "(eg. if it was a file edit, the new_string was NOT written to the file). STOP what "
+           "you are doing and wait for the user to tell you how to proceed.")
+
+
+def answered(*pairs):
+    """The human's answer to a question tool, as the harness hands it back."""
+    said = " ".join(f'"{q}"="{a}"' for q, a in pairs)
+    return result("Your questions have been answered: " + said
+                  + ". You can now continue with the user's answers in mind.")
+
+
 class Case(unittest.TestCase):
 
     def setUp(self):
@@ -77,7 +120,7 @@ class Case(unittest.TestCase):
         payload = {"session_id": "0f1e", "transcript_path": transcript,
                    "cwd": str(project.root), "hook_event_name": "Stop",
                    "stop_hook_active": False, "permission_mode": "default",
-                   "last_assistant_message": "The pins are written.",
+                   "last_assistant_message": REPORT,
                    "background_tasks": [], "session_crons": [],
                    "effort": {"level": "medium"}, "prompt_id": "0a1b"}
         payload.update(overrides)
@@ -87,25 +130,33 @@ class Case(unittest.TestCase):
                               cwd=project.elsewhere, env=R.clean_env(), capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=60)
 
-    def pushed(self, result):
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertTrue(result.stdout.strip(), "expected the agent to be sent back to work, "
-                                               "got silence")
-        out = json.loads(result.stdout)
+    def pushed(self, result_):
+        self.assertEqual(0, result_.returncode, result_.stderr)
+        self.assertTrue(result_.stdout.strip(), "expected the agent to be sent back to work, "
+                                                "got silence")
+        out = json.loads(result_.stdout)
         self.assertEqual(["decision", "reason"], sorted(out))
         self.assertEqual("block", out["decision"])
         return out["reason"]
 
-    def assert_silent(self, result):
-        self.assertEqual("", result.stdout.strip(), "expected the stop to stand")
-        self.assertEqual("", result.stderr.strip())
-        self.assertEqual(0, result.returncode)
+    def assert_silent(self, result_):
+        self.assertEqual("", result_.stdout.strip(), "expected the stop to stand")
+        self.assertEqual("", result_.stderr.strip())
+        self.assertEqual(0, result_.returncode)
 
-    def working(self, upto="pins", text=F.NEXT_PLAN, said="The pins are written."):
+    def working(self, upto="pins", text=F.NEXT_PLAN, said=REPORT):
         """A session that invoked ctdd-change, was told to go on, ran something
         that names the plan, and is now ending its turn."""
         self.p.plan("orders", upto, text)
         return self.p.transcript(R.skill_call(), human(), ran(), agent(said))
+
+    def session(self, *records):
+        """The same session with the turn's records given: the plan stands
+        where the hook would block, so what the records hold decides."""
+        if not getattr(self, "_planned", False):
+            self.p.plan("orders", "pins")
+            self._planned = True
+        return self.p.transcript(R.skill_call(), *records)
 
 
 class PushTests(Case):
@@ -152,31 +203,187 @@ class PushTests(Case):
         t = self.p.transcript(R.skill_call(), human(),
                               ran("python3 check-plan.py docs/plans/orders.md"),
                               ran("python3 check-plan.py docs/plans/refunds.md"),
-                              agent("The pins are written."))
+                              agent(REPORT))
         self.assertIn("refunds.redstate.log", self.pushed(self.stop(t)))
+
+    def test_every_kind_of_edit_and_command_counts_as_work(self):
+        """One tool each. A turn that only read, searched or loaded a skill
+        edited nothing and ran nothing."""
+        self.p.plan("orders", "pins")
+        named = ran()       # names the plan, in an earlier turn that asked a question
+        for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"):
+            t = self.p.transcript(R.skill_call(), human("which plan is this"), named,
+                                  agent("The orders plan."), human(),
+                                  R.tool_call(tool, file_path="src/a.cs"), agent(REPORT))
+            self.pushed(self.stop(t))
+        for tool in ("Read", "Grep", "Glob", "Skill", "TodoWrite"):
+            t = self.p.transcript(R.skill_call(), human("which plan is this"), named,
+                                  agent("The orders plan."), human(),
+                                  R.tool_call(tool, file_path="src/a.cs"), agent(REPORT))
+            self.assert_silent(self.stop(t))
+
+
+class GoAheadTests(Case):
+    """The human's last word decides. A go-ahead is the only one that lets the
+    hook speak, and every case here was either measured or found by review."""
+
+    def test_an_approval_a_release_and_a_continue_are_go_aheads(self):
+        for said in ("approve", "Approved.", "ok", "yes", "go on", "continue", "proceed",
+                     "implement phase 1 and 2", "all phases", "phase 2", "keep going",
+                     "approve with the note limit at 200", "Yes, go ahead"):
+            t = self.session(human(said), ran(), agent(REPORT))
+            self.pushed(self.stop(t))
+
+    def test_told_to_stop_it_stops(self):
+        """From the review of 0.61.0: told `commit and stop there for today`,
+        the agent committed, said it was stopping as asked, and was sent back
+        to the plan."""
+        for said in ("commit and stop there for today", "ok, stop there", "yes but wait for me",
+                     "go on to the validator then pause", "ok, but first fix the typo",
+                     "continue later", "don't continue yet", "approve only the first phase"):
+            t = self.session(human(said), ran("git commit -m orders"),
+                             agent("Committed. Stopping as you asked."))
+            self.assert_silent(self.stop(t, last_assistant_message="Committed. Stopping as "
+                                                                   "you asked."))
+
+    def test_a_side_task_is_not_the_change(self):
+        """From the same review: `leave the orders change and fix the README
+        typo`, one edit, and the hook sent the agent back to the orders plan."""
+        t = self.session(human(), ran(), agent(REPORT),
+                         human("leave the orders change and fix the README typo"),
+                         R.tool_call("Edit", file_path="README.md", old_string="teh",
+                                     new_string="the"), agent("Fixed the typo."))
+        self.assert_silent(self.stop(t, last_assistant_message="Fixed the typo."))
+
+    def test_a_question_from_the_human_is_not_a_go_ahead(self):
+        t = self.session(human(), ran(), agent(REPORT), human("ok to squash these two tests?"),
+                         ran("git log --oneline"), agent("Yes, they assert the same thing."))
+        self.assert_silent(self.stop(t, last_assistant_message="Yes, they assert the same "
+                                                               "thing."))
+
+    def test_a_long_message_that_opens_with_ok_is_an_instruction(self):
+        said = ("ok and rename the handler to SetOrderStateHandler everywhere it is used in "
+                "the application and the test projects")
+        t = self.session(human(said), ran(), agent("Renamed."))
+        self.assert_silent(self.stop(t, last_assistant_message="Renamed."))
+
+    def test_a_message_typed_while_the_agent_worked_is_the_humans_last_word(self):
+        """The harness records it as a queued command and writes no user
+        record: 39 of 42 found in real transcripts had none. 0.61.0 looked for
+        user records only, so `stop there`, typed mid-turn, was never seen."""
+        t = self.session(human(), ran(), queued("stop there"), ran(), agent("Stopped."))
+        self.assert_silent(self.stop(t, last_assistant_message="Stopped."))
+        t = self.session(human("what is left"), ran(), queued("ok go on"), ran(), agent(REPORT))
+        self.pushed(self.stop(t))
+
+    def test_a_queued_message_that_is_not_the_humans_is_not_their_word(self):
+        """Task notifications and other sessions' messages are queued the same
+        way, with another origin or another mode."""
+        for other in (queued("stop there", origin="peer"),
+                      queued("<task-notification>done</task-notification>",
+                             origin="task-notification", mode="task-notification"),
+                      queued("stop there", origin="human", mode="task-notification"),
+                      queued("stop there and update the task list", meta=True)):
+            t = self.session(human(), ran(), other, ran(), agent(REPORT))
+            self.pushed(self.stop(t))
+
+    def test_a_refused_tool_call_is_the_human_saying_no(self):
+        """From the review: an edit refused with `leave that file alone and
+        wait` counted as work, and the agent was told to carry on."""
+        t = self.session(human(), ran(), R.tool_call("Edit", file_path="src/a.cs"),
+                         result(REFUSAL, error=True), agent("I will leave that file alone."))
+        self.assert_silent(self.stop(t, last_assistant_message="I will leave that file alone."))
+        told = ("The user doesn't want to proceed with this tool use. The tool use was "
+                "rejected. To tell you how to proceed, the user said: leave that file alone")
+        t = self.session(human(), ran(), R.tool_call("Edit", file_path="src/a.cs"),
+                         result(told, error=True), ran(), agent("Left alone."))
+        self.assert_silent(self.stop(t, last_assistant_message="Left alone."))
+
+    def test_an_interruption_is_the_human_stepping_in(self):
+        t = self.session(human(), ran(), human("[Request interrupted by user]", origin=None),
+                         agent("Stopped where you interrupted."))
+        self.assert_silent(self.stop(t, last_assistant_message="Stopped where you "
+                                                               "interrupted."))
+
+    def test_an_answer_to_a_question_tool_is_read_as_what_it_says(self):
+        """Stops are offered as selectable options, so an approval is as often
+        a selection as a typed word. The harness hands it back as a tool
+        result naming the question and the answer."""
+        go = answered(("Approve this plan?", "Approve"))
+        t = self.session(human("add the order-state endpoint"), ran(), go, ran(), agent(REPORT))
+        self.pushed(self.stop(t))
+        other = answered(("Where do the pins go?", "In the integration project"))
+        t = self.session(human(), ran(), other, ran(), agent(REPORT))
+        self.assert_silent(self.stop(t))
+        both = answered(("Approve this plan?", "Approve"), ("Hold-out?", "Decline, but wait"))
+        t = self.session(human(), ran(), both, ran(), agent(REPORT))
+        self.assert_silent(self.stop(t))
+
+    def test_a_dismissed_question_is_not_an_answer(self):
+        t = self.session(human(), ran(), result(REFUSAL, error=True), ran(), agent(REPORT))
+        self.assert_silent(self.stop(t))
+
+    def test_what_the_harness_writes_is_not_the_humans_word(self):
+        """Each of these arrives as a user record. None opens a turn of the
+        human's, so the go-ahead before it still stands and the work after it
+        still counts."""
+        compacted = R.said("Summary of the session so far: the orders change was planned.")
+        compacted["isCompactSummary"] = True
+        # A skill's text arrives this way when the agent loads one, which the
+        # workflow has it do at step 7. Taking it for the human's word would
+        # silence the hook for the rest of every turn that wrote a test.
+        skill = R.said("Base directory for this skill: C:/plugins/ctdd/skills/ctdd-tests"
+                       + NL + NL + "# ctdd-tests" + NL + "Write tests as the spec.")
+        skill["isMeta"] = True
+        for written in (human("<task-notification>build done</task-notification>",
+                              origin="task-notification"),
+                        human("stop there", origin="peer"),
+                        compacted, skill,
+                        R.said("This session is being continued from a previous conversation."),
+                        human("<system-reminder>The task list is stale.</system-reminder>",
+                              origin=None),
+                        human("<local-command-stdout>ok</local-command-stdout>", origin=None),
+                        feedback("another hook's note")):
+            t = self.session(human(), written, ran(), agent(REPORT))
+            self.pushed(self.stop(t))
+
+    def test_a_notification_after_a_push_does_not_earn_a_second_one(self):
+        """From the review: pushed once, then a task's notification, a command
+        and a plain report gave a second block, because the notification was
+        taken for the human opening a new turn."""
+        notice = human("<task-notification>build done</task-notification>",
+                       origin="task-notification")
+        t = self.session(human(), ran(), agent(REPORT),
+                         feedback(MARK + " the gate. Next: 7.9. Carry on."),
+                         ran(), agent("Still on it."), notice, ran(), agent("The build is in."))
+        self.assert_silent(self.stop(t, last_assistant_message="The build is in."))
+
+    def test_a_message_with_no_origin_is_read_as_typed(self):
+        """A session run from the command line hands its message over with no
+        origin, and so do older transcripts."""
+        t = self.session(human("go on", origin=None), ran(), agent(REPORT))
+        self.pushed(self.stop(t))
 
 
 class SilenceTests(Case):
-    """Every case where the stop stands. Each starts from a state the hook
-    would otherwise block, so the one condition under test is what decides."""
+    """Every other case where the stop stands. Each starts from a state the
+    hook would otherwise block, so the one condition under test decides."""
 
     def test_it_pushes_once_and_never_twice(self):
         t = self.working()
         self.pushed(self.stop(t))
         self.assert_silent(self.stop(t, stop_hook_active=True))
 
-    def test_its_own_feedback_in_this_turn_counts_as_the_push(self):
+    def test_its_own_feedback_since_the_humans_word_counts_as_the_push(self):
         """The harness's flag is one witness and the transcript is another: a
         stop this hook already blocked is in the turn as its feedback."""
-        self.p.plan("orders", "pins")
-        t = self.p.transcript(R.skill_call(), human(), ran(), agent("The pins are written."),
-                              feedback(MARK + " the gate. Next: 7.9. Carry on."),
-                              ran(), agent("Still on it."))
+        t = self.session(human(), ran(), agent(REPORT),
+                         feedback(MARK + " the gate. Next: 7.9. Carry on."),
+                         ran(), agent("Still on it."))
         self.assert_silent(self.stop(t))
-        earlier = self.p.transcript(R.skill_call(), human(), ran(), agent("Done."),
-                                    feedback(MARK + " the gate. Next: 7.9. Carry on."),
-                                    human("thanks, keep going"), ran(),
-                                    agent("The pins are written."))
+        earlier = self.session(human(), ran(), agent("Done."),
+                               feedback(MARK + " the gate. Next: 7.9. Carry on."),
+                               human("keep going"), ran(), agent(REPORT))
         self.pushed(self.stop(earlier))
 
     def test_plan_mode_is_left_alone(self):
@@ -200,9 +407,21 @@ class SilenceTests(Case):
             + "1. Shop.Tests (recommended: the handler's tests are there)" + NL
             + "2. Shop.IntegrationTests" + NL + "Free text is fine too.")))
 
+    def test_a_long_decision_prompt_stands(self):
+        """From the review: a question, three options with a line of detail
+        each, a recommendation and a free-text line were more than the eight
+        closing lines 0.61.0 looked at, and the prompt was blocked."""
+        prompt = ["Phase 1 is in.", "", "How far should I continue?"]
+        for n, label in enumerate(("Phase 2 only", "Phases 2 and 3", "Correct phase 1 first",
+                                   "Stop here"), 1):
+            prompt += [f"{n}. {label}.", "   It builds on what is there and stops at its "
+                                         "checkpoint.", "   Nothing else changes."]
+        prompt += ["Recommended: none, this one is yours.", "Free text is fine too."]
+        self.assert_silent(self.stop(self.working(), last_assistant_message=NL.join(prompt)))
+
     def test_a_question_far_above_the_closing_lines_does_not(self):
         """A report that opened by quoting the human's question is not asking."""
-        report = ["You asked: why two test projects?"] + [f"- step {n} done" for n in range(9)]
+        report = ["You asked: why two test projects?"] + [f"- step {n} done" for n in range(24)]
         self.pushed(self.stop(self.working(), last_assistant_message=NL.join(report)))
 
     def test_a_question_mark_in_quoted_code_is_not_a_question(self):
@@ -234,11 +453,22 @@ class SilenceTests(Case):
             + NL + "- beside the handler tests" + NL + "- in the integration project")))
 
     def test_a_named_finding_stands(self):
+        """Each state the workflow stops on, as an agent writes it: joined by
+        a hyphen, counted, conjugated."""
         t = self.working()
         for said in ("The new test passed before any code was written: premature green.",
-                     "currently_accepts_note_of_500 is a broken pin.",
+                     "That is a premature-green run.",
+                     "The stubs do not build: compile red.",
+                     "It is compile-red until the port has the member.",
                      "The run is wrong red: it fails on a missing fixture.",
-                     "One pin failed after the change: currently_accepts_note_of_500.",
+                     "A wrong-red run, on a missing fixture.",
+                     "The assertion was loosened to pass: weakened-green.",
+                     "currently_accepts_note_of_500 is a broken pin.",
+                     "Two broken pins after the change.",
+                     "State: pin fail.",
+                     "One pin failed against the unchanged code.",
+                     "Green was reached by loosening an assertion: weakened green.",
+                     "A target file changed outside the approved plan.",
                      "Verification: NOT RUN — the build agent is offline."):
             self.assert_silent(self.stop(t, last_assistant_message=said))
 
@@ -259,65 +489,59 @@ class SilenceTests(Case):
         self.assert_silent(self.stop(asking, last_assistant_message=None))
 
     def test_a_turn_that_edited_nothing_and_ran_nothing_stands(self):
-        """An answer to a side question is a finished turn, however much work
-        came before the question."""
-        self.p.plan("orders", "pins")
-        answer = self.p.transcript(
-            R.skill_call(), human(), ran(), agent("The pins are written."),
-            human("what does the second pin cover"),
-            R.tool_call("Read", file_path="tests/a_tests.cs"),
-            agent("It covers a note of exactly 500 characters."))
-        self.assert_silent(self.stop(answer))
-        worked = self.p.transcript(
-            R.skill_call(), human(), ran(), agent("The pins are written."),
-            human("what does the second pin cover"),
-            R.tool_call("Edit", file_path="tests/a_tests.cs", old_string="a", new_string="b"),
-            agent("It covers a note of exactly 500 characters, and I renamed it."))
-        self.pushed(self.stop(worked))
+        """Told to go on, the agent read a file and reported. Nothing was
+        edited or run, so there is no work to send it back to: whatever it
+        said is a finished turn."""
+        named = ran()
+        only_read = self.session(human("which plan is this"), named, agent("The orders plan."),
+                                 human(), R.tool_call("Read", file_path="tests/a_tests.cs"),
+                                 agent("It covers a note of exactly 500 characters."))
+        self.assert_silent(self.stop(only_read))
+        edited = self.session(human("which plan is this"), named, agent("The orders plan."),
+                              human(), R.tool_call("Edit", file_path="tests/a_tests.cs",
+                                                   old_string="a", new_string="b"),
+                              agent("It covers a note of exactly 500 characters."))
+        self.pushed(self.stop(edited))
+
+    def test_work_before_the_humans_word_is_not_this_turns(self):
+        t = self.session(human(), ran(), agent(REPORT), human("go on"),
+                         agent("On it in a moment."))
+        self.assert_silent(self.stop(t, last_assistant_message="On it in a moment."))
 
     def test_a_tool_result_is_not_the_humans_message(self):
         """A tool's result arrives as a user record, and the harness can attach
-        a note of its own to it as text. Taking that for the turn's start would
-        hide the work done before it. The first version of this test had no
+        a note of its own to it as text. Taking that for the human's word would
+        hide the go-ahead before it. The first version of this test had no
         text beside the result, and passed with the condition deleted."""
-        self.p.plan("orders", "pins")
-        result = {"type": "user", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "toolu_02", "content": "ok"},
-            {"type": "text", "text": "<system-reminder>The task list has not been updated "
-                                     "recently.</system-reminder>"}]}}
-        t = self.p.transcript(R.skill_call(), human(), ran(), result,
-                              agent("The pins are written."))
+        note = "<system-reminder>The task list has not been updated recently.</system-reminder>"
+        t = self.session(human(), ran(), result("ok", also="Done, and one more thing."),
+                         result("ok", also=note), agent(REPORT))
         self.pushed(self.stop(t))
 
     def test_a_subagents_records_are_not_the_turns(self):
         """Older transcripts hold a subagent's records beside the session's own,
-        marked as a side chain. Its prompt is not the human's message, and what
+        marked as a side chain. Its prompt is not the human's word, and what
         it ran is not what the agent ran."""
-        self.p.plan("orders", "pins")
-        prompt = R.said("Find where notes are validated.")
+        prompt = human("Find where notes are validated.")
         prompt["isSidechain"] = True
-        t = self.p.transcript(R.skill_call(), human(), ran(), prompt,
-                              agent("The pins are written."))
-        self.pushed(self.stop(t))
+        self.pushed(self.stop(self.session(human(), ran(), prompt, agent(REPORT))))
+        named = ran()
         search = R.tool_call(command="grep -rn note src/")
         search["isSidechain"] = True
-        t = self.p.transcript(R.skill_call(), human(), ran(), agent("The pins are written."),
-                              human("where are notes validated"), search,
-                              agent("In the command validator."))
+        t = self.session(human("which plan is this"), named, agent("The orders plan."),
+                         human(), search, agent("In the command validator."))
         self.assert_silent(self.stop(t))
 
     def test_a_session_that_never_ran_ctdd_change_stands(self):
         self.p.plan("orders", "pins")
-        t = self.p.transcript(human(), ran(), agent("The pins are written."))
+        t = self.p.transcript(human(), ran(), agent(REPORT))
         self.assert_silent(self.stop(t))
-        t = self.p.transcript(R.skill_call("ctdd:ctdd-tests"), human(), ran(),
-                              agent("The pins are written."))
+        t = self.p.transcript(R.skill_call("ctdd:ctdd-tests"), human(), ran(), agent(REPORT))
         self.assert_silent(self.stop(t))
 
     def test_with_no_plan_to_find_it_stands(self):
         self.p.plan("orders", "pins")
-        t = self.p.transcript(R.skill_call(), human(), ran("dotnet build"),
-                              agent("It builds."))
+        t = self.p.transcript(R.skill_call(), human(), ran("dotnet build"), agent("It builds."))
         self.assert_silent(self.stop(t))
         empty = R.Project(self)
         t = empty.transcript(R.skill_call(), human(), ran(), agent("It builds."))
@@ -339,6 +563,22 @@ class SilenceTests(Case):
         self.assert_silent(self.stop(self.working("red")))
         self.assert_silent(self.stop(self.working("intended")))
 
+    def test_at_a_finding_the_files_show_it_stands(self):
+        """A pin that fails against the unchanged code, a new test that already
+        passes, a pin the change broke. The agent may report any of them in
+        words no pattern knows, so the files decide: 0.61.0 read all three as
+        the agent's own next step."""
+        plain = "One of the saved runs does not look right."
+        t = self.working("pins")
+        self.p.put("orders.pinstate.log", F.PIN_RED)
+        self.assert_silent(self.stop(t, last_assistant_message=plain))
+        t = self.working("red")
+        self.p.put("orders.redstate.log", F.NEW_GREEN)
+        self.assert_silent(self.stop(t, last_assistant_message=plain))
+        t = self.working("verify")
+        self.p.put("orders.pinstate-after.log", F.PIN_RED)
+        self.assert_silent(self.stop(t, last_assistant_message=plain))
+
     def test_during_a_phased_implementation_it_stands(self):
         """The files cannot tell a finished phase from the middle of one, so a
         checkpoint and a needless stop look the same, and the hook is silent."""
@@ -352,6 +592,9 @@ class SilenceTests(Case):
 
     def test_at_a_holdout_that_still_waits_it_stands(self):
         self.assert_silent(self.stop(self.working("pins-after", F.NEXT_HOLDOUT)))
+        failed = F.NEXT_HOLDOUT.replace("- result: pending", "- result: failed — 33.33 is off")
+        self.assert_silent(self.stop(self.working("pins-after", failed),
+                                     last_assistant_message="The sealed run is back."))
 
     def test_at_the_handover_it_stands(self):
         self.assert_silent(self.stop(self.working("packet")))
@@ -382,20 +625,26 @@ class TurnTests(unittest.TestCase):
         self.hook = _load("ctdd_continue_under_test", HOOK)
         self.p = R.Project(self)
 
-    def test_a_long_turn_is_read_back_to_the_humans_message(self):
+    def test_a_long_turn_is_read_back_to_the_humans_word(self):
         filler = [R.tool_call("Read", file_path=f"src/file{n}.cs") for n in range(400)]
         t = self.p.transcript(R.skill_call(), human(), ran(), *filler, agent("Done."))
         self.hook._TAIL = 2000
-        self.assertEqual((True, False, "Done."), self.hook.this_turn(t))
+        self.assertEqual((True, True, False, "Done."), self.hook.this_turn(t))
 
-    def test_past_the_limit_the_window_is_the_turn(self):
-        """A turn longer than the limit is a long autonomous one. What the
-        window holds is judged as the turn, never the whole file re-read."""
+    def test_with_the_humans_word_out_of_reach_nothing_is_released(self):
+        """A turn longer than the limit is a long autonomous one. The hook does
+        not guess what the human last said: it leaves the stop alone."""
         early = [ran()] + [R.tool_call("Read", file_path=f"src/file{n}.cs") for n in range(400)]
         t = self.p.transcript(R.skill_call(), human(), *early, agent("Done."))
         self.hook._TAIL = self.hook._TAIL_MAX = 2000
-        worked, pushed, said = self.hook.this_turn(t)
-        self.assertEqual((False, False, "Done."), (worked, pushed, said))
+        self.assertEqual((False, False, False, ""), self.hook.this_turn(t))
+
+    def test_a_go_ahead_is_short_assents_and_holds_nothing_back(self):
+        for said in ("ok", "Yes.", "go ahead", "approve", "implement phase 1 and 2", "all of them"):
+            self.assertTrue(self.hook.go_ahead(said), said)
+        for said in ("", "thanks", "stop", "ok stop", "yes?", "1", "Domain, approve",
+                     "no", "not yet", "ok " + "and then this " * 6):
+            self.assertFalse(self.hook.go_ahead(said), said)
 
 
 class RegistrationTests(unittest.TestCase):
@@ -434,10 +683,10 @@ class RegistrationTests(unittest.TestCase):
             .replace("${CLAUDE_PLUGIN_ROOT}", HERE.parent.as_posix())
         p = R.Project(self)
         p.plan("orders", "pins")
-        t = p.transcript(R.skill_call(), human(), ran(), agent("The pins are written."))
+        t = p.transcript(R.skill_call(), human(), ran(), agent(REPORT))
         payload = {"transcript_path": t, "cwd": str(p.root), "hook_event_name": "Stop",
                    "stop_hook_active": False, "permission_mode": "default",
-                   "last_assistant_message": "The pins are written."}
+                   "last_assistant_message": REPORT}
         r = subprocess.run([bash, "-c", command], input=json.dumps(payload),
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=60, env=R.clean_env())
