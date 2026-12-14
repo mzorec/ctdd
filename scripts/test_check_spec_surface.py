@@ -330,9 +330,10 @@ class PlanFormatExampleTests(unittest.TestCase):
     def setUp(self):
         fmt = (Path(__file__).resolve().parents[1] / "skills" / "ctdd-change"
                / "references" / "plan-format.md").read_text(encoding="utf-8")
-        # the worked example, not the skeleton: both carry the section names
-        start = fmt.index("One capture below the authorized amount")
-        self.example = fmt[start:]
+        # the worked example, not the skeleton: both carry the section names.
+        # Found by its fence, not its first words: 0.64.0 rewrote those.
+        self.example = re.search(r"## Complete example.*?```markdown\n(.*?)```", fmt,
+                                 re.S).group(1)
         eb = self.example.index("Existing behavior" + chr(10))
         bf = self.example.index("Behavior flow" + chr(10))
         self.existing = self.example[eb:bf]
@@ -1815,7 +1816,19 @@ class CrossSkillAgreementTests(unittest.TestCase):
     # `flow:` line and a `covers:` sentence rewritten in plain words, which
     # is what agents copy. No displacement was found worth making, and the
     # owner approved the move.
-    MAX_PLAN_GATED_METHODOLOGY_CHARS = 52400
+    #
+    # 52,400 — 53,000 in 0.64.0, approved by the owner on 2026-12-09 ("Build
+    # it", once told the cost: about +625 on plan-format.md, 561 over). At a
+    # real gate the owner found the plan's top hard to read: no title, the
+    # requirement after some 1,400 characters of decisions, and an intended
+    # behavior written in code words. The skeleton and the example now open
+    # with a title, the requirement and the intended behavior in plain
+    # words, then the highest risk and `You can refuse:` and `You act:` as
+    # numbered lists, then the `Risk:` line. plan-format.md is +626, taking
+    # the route from 52,336 to 52,962. The displacement on offer, cutting
+    # the two sentences that describe the summary in prose, is pinned by
+    # guards, and the owner took the move instead.
+    MAX_PLAN_GATED_METHODOLOGY_CHARS = 53000
     """ctdd-tests keeps craft work (de-flaking, altitude, renaming) out of the
     plan gate, while every consumer of the diff — this script, the hook, and
     ctdd-review — reads any modified test as a changed requirement. Both are
@@ -2940,13 +2953,19 @@ class CrossSkillAgreementTests(unittest.TestCase):
         """The format requires the summary to name each decision the human may
         refuse, one line each; the canonical summary named **none** of them. So an
         agent copying it approved a plan whose `Residual risk` says the expiry
-        path is covered only by the sealed hold-out — without ever being told."""
+        path is covered only by the sealed hold-out — without ever being told.
+
+        From 0.64.0 the example's top opens with a title, the requirement and
+        the intended behavior, so the decisions are read where they now stand:
+        after the intended behavior and above the `Risk:` line, and only there,
+        or a word of the requirement or the behavior could meet a token."""
         import re as _re
         fmt = (self._skills() / "ctdd-change" / "references"
                / "plan-format.md").read_text(encoding="utf-8")
         ex = _re.search(r"## Complete example.*?```markdown\n(.*?)```", fmt,
                         _re.S).group(1)
-        summary = ex.split("\n")[0].lower()
+        top = ex.split("\nRisk: ", 1)[0]
+        summary = top[top.index("\n\n", top.index("\nIntended behavior:") + 1):].lower()
         for token in ("blocking", "assum", "gap", "not reached", "nfr", "residual",
                       "adr"):
             self.assertIn(token, summary,
@@ -3018,6 +3037,44 @@ class CrossSkillAgreementTests(unittest.TestCase):
         self.assertEqual(
             ["  - covers: <the situation, then what happens, in plain words>."],
             [l for l in skeleton.split("\n") if l.strip().startswith("- covers:")])
+
+    def test_the_intended_behavior_line_asks_for_plain_words_and_names_no_code(self):
+        """The owner, 2026-12-09, at a real gate whose intended behavior was one
+        line of 2,865 characters naming types, configuration paths and an
+        exception: it should read as business behavior, not as code changes.
+        Agents wrote it that way because the example did. The skeleton line
+        says what to write and what to leave out, and is asserted whole: a
+        fragment can stay true while the line around it changes meaning."""
+        fmt = (self._skills() / "ctdd-change" / "references"
+               / "plan-format.md").read_text(encoding="utf-8")
+        skeleton = fmt.split("## Complete example", 1)[0]
+        self.assertEqual(
+            ["Intended behavior: <each thing the service will do differently, in plain "
+             "words, then what stays as it is. Name no type, method or file.>"],
+            [l for l in skeleton.split("\n") if l.startswith("Intended behavior")])
+
+    def test_the_example_top_reads_title_requirement_behavior_then_decisions(self):
+        """The order the owner asked for at a real gate: a title, then what the
+        change is for and what it does, then what the human may refuse and
+        what they must do, then the `Risk:` line. The example is what agents
+        copy, so its top is held to that order, and its intended behavior to
+        a list in plain words, with no code span."""
+        import re as _re
+        fmt = (self._skills() / "ctdd-change" / "references"
+               / "plan-format.md").read_text(encoding="utf-8")
+        ex = _re.search(r"## Complete example.*?```markdown\n(.*?)```", fmt,
+                        _re.S).group(1)
+        top = ex.split("\nRisk: ", 1)[0]
+        self.assertRegex(top.split("\n", 1)[0], r"^# \S", "the example has no title")
+        at = [top.find(m) for m in ("\nBusiness requirement: ", "\nIntended behavior:\n",
+                                    "\nYou can refuse:\n1. ", "\nYou act:\n1. ")]
+        self.assertNotIn(-1, at, "the example's top lost a part")
+        self.assertEqual(sorted(at), at, "the example's top is out of the asked order")
+        start = top.index("\nIntended behavior:\n")
+        behavior = top[start:top.index("\n\n", start + 1)]
+        self.assertGreaterEqual(behavior.count("\n- "), 2,
+                                "the example's intended behavior is no longer a list")
+        self.assertNotIn("`", behavior, "the example's intended behavior names code again")
 
     def test_an_adr_reaches_the_status_its_freeze_needs(self):
         """`Accepted` appeared only in a rule and the template's enum, and the rule

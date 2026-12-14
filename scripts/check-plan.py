@@ -44,7 +44,9 @@ run.
 
 --gate emits the step 6.1 gate presentation from the plan file, after every
 check has passed and never for a plan that fails one: the path and derived
-tier, the decision summary verbatim, the categorical line, then `Hold-out`,
+tier, the plan's top verbatim (a plan that opens with a title prints it
+there, with no label; an untitled one under `Decision summary, verbatim:`),
+the categorical line, then `Hold-out`,
 `Behavior flow`, `Known gaps`, `Assumptions`, `Uncovered or ambiguous` and the
 altitude table, each in full and read from the approved region; where the
 tests name the steps of `Flow after change`, that part prints with the cases
@@ -1114,6 +1116,60 @@ _GATE_SECTIONS = (("hold-out decision", "Hold-out"),
                   ("structure", "Structure"))
 _SUMMARY, _RISK_LINE = "the decision summary", "the `Risk:` line"
 
+# A plan may open with a title: a markdown heading in its own words. From
+# 0.64.0 the format shows one, then the requirement and the intended behavior,
+# then the highest risk and the decisions the human may refuse, then the
+# `Risk:` line - so a titled plan's top is more than a summary, and the gate
+# prints it under the plan path with no label.
+_TITLE = re.compile(r"^#{1,6}\s+\S")
+# The list of decisions the human may refuse. Its items follow the label, or a
+# one-line form carries the decision after the colon.
+_REFUSE = re.compile(r"^\s*(?:[-*]\s+|#{1,6}\s+)?[`*_]*you\s+can\s+refuse\b[`*_]*\s*:?\s*(.*)$",
+                     re.I)
+_ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
+
+
+def plan_title(text):
+    """The plan's first non-blank line when it is a markdown heading, or None."""
+    first = next((l for l in text.split(chr(10)) if l.strip()), "").strip()
+    return first if _TITLE.match(first) else None
+
+
+def _names_a_section(line):
+    """True when `line` reads as the start of a section, conditional ones
+    included: every section pattern accepts a `#` heading, so a title can."""
+    return any(re.match(pat, line, re.I) for _, pat in list(REQUIRED) + _EXTRA_BOUNDARIES)
+
+
+def refusable_listed(text):
+    """True when a `You can refuse:` list with at least one decision stands
+    above the `Risk:` line, in the part of the plan the gate prints as its top."""
+    lines = _untailed(text).split(chr(10))
+    cat = categorical_line(_untailed(text))
+    end = len(lines)
+    if cat:
+        end = next((i for i, l in enumerate(lines) if l.strip() == cat.strip()), end)
+    for i in range(end):
+        m = _REFUSE.match(lines[i])
+        if not m:
+            continue
+        if m.group(1).strip().strip("`*_").strip():
+            return True
+        if _ITEM.match(next((l for l in lines[i + 1:end] if l.strip()), "")):
+            return True
+    return False
+
+
+def _top_lines(top):
+    """The plan's top as the gate prints it. A titled plan's top opens with its
+    title, so it needs no label; an untitled plan's summary keeps the one it
+    has always had."""
+    if not top:
+        return []
+    if _TITLE.match(top.split(chr(10), 1)[0].strip()):
+        return [top, ""]
+    return ["Decision summary, verbatim:", "", top, ""]
+
 
 def _squash(s):
     return " ".join((s or "").split())
@@ -1132,7 +1188,8 @@ def _gate_visible(text):
     cat = categorical_line(body)
     # The summary has no heading - it is everything above the categorical line -
     # so it is the one gate-visible part with nothing marking it, and the one
-    # the agent is most likely to replace with its own words.
+    # the agent is most likely to replace with its own words. In a titled plan
+    # it holds the title, the requirement and the intended behavior too.
     head = min([i for i, _ in bounds.values()] or [len(lines)])
     if cat:
         for i, line in enumerate(lines):
@@ -1802,8 +1859,7 @@ def gate_presentation(text, plan_src, tier, required_names, altitude, plan_file=
     visible = _gate_visible(text)
     view, found, cases = cases_view(text)
     out = [f"Plan: {plan_src} ({tier})", ""]
-    if visible[_SUMMARY]:
-        out += ["Decision summary, verbatim:", "", visible[_SUMMARY], ""]
+    out += _top_lines(visible[_SUMMARY])
     if visible[_RISK_LINE]:
         out += [visible[_RISK_LINE], ""]
     for key, label in _GATE_SECTIONS:
@@ -1862,7 +1918,7 @@ def delta_presentation(base, text, plan_src, tier, base_rev, approved, altitude)
         out += ["Decisions confirmed since then:"] + decisions + [""]
     for label in changed:
         if label == _SUMMARY:
-            out += ["Decision summary, verbatim:", "", now[label], ""]
+            out += _top_lines(now[label])
         else:
             out += [now[label], ""]
     if changed:
@@ -3020,6 +3076,19 @@ def main(argv=None):
                   "that reads it.")
             return 1
 
+    # A plan's first line, when it is a heading, is its title, unless it reads
+    # as a section: every section pattern accepts a `#` heading, so
+    # `# Risk-based capture limits` satisfies the `Risk level` presence check
+    # and `_section_bounds` takes it for the section, and a plan that opens
+    # with `## Business requirement` has no title at all. Refused here, before
+    # those checks run, with the advice that fits both.
+    title = plan_title(text)
+    if title and _names_a_section(title):
+        print(f"check-plan: the plan opens with {title[:60]!r}, which reads as a section, not as a "
+              f"title: every section may be written as a heading. Open the plan with a title whose "
+              f"first words name no section.")
+        return 1
+
     tier = plan_tier(text)
     required = required_for(tier)
     altitude_lines = []
@@ -3382,13 +3451,25 @@ def main(argv=None):
     # and with no heading of its own, which is why nothing could extract it and why
     # deleting it from the format's own example still exited 0 at 19 of 19. A regex
     # cannot express "not any of the section headings", so check it against them.
-    first = next((l for l in text.split("\n") if l.strip()), "")
-    if (any(re.match(pat, first, re.IGNORECASE) for _, pat in REQUIRED)
-            or CATEGORICAL_LINE.search(first) or len(first.strip()) < 20):
+    # A title of any length may stand above it. From 0.64.0 a titled plan may
+    # open with its requirement instead, and then its decisions are the
+    # `You can refuse:` list above the `Risk:` line: the title must not stand in
+    # for them, as a 20-character title did for the summary before.
+    opening = [l for l in text.split("\n") if l.strip()][1 if title else 0:]
+    first = opening[0] if opening else ""
+    prose = not (any(re.match(pat, first, re.IGNORECASE) for _, pat in REQUIRED)
+                 or CATEGORICAL_LINE.search(first) or len(first.strip()) < 20)
+    if title and not prose and not refusable_listed(text):
+        print("check-plan: MISSING the decisions you can refuse — after the title the plan "
+              f"opens with {first.strip()[:48]!r}, and no `You can refuse:` list stands "
+              f"above the `Risk:` line. List there each decision the human may refuse, one "
+              f"per line; `Business requirement` is always one of them.")
+        return 1
+    if not title and not prose:
         print("check-plan: MISSING the decision summary — the plan opens with "
-              f"{first.strip()[:48]!r} rather than prose. 6.1 leads the gate "
-              f"presentation with it and 6.2 copies it verbatim, so the gate "
-              f"rests on it.")
+              f"{first.strip()[:48]!r} rather than a `# ` title or summary prose. 6.1 "
+              f"leads the gate presentation with it and 6.2 copies it verbatim, so the "
+              f"gate rests on it.")
         return 1
 
     # A content digest, so "the current plan revision" in the write freeze is

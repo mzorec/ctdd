@@ -274,14 +274,27 @@ class CheckPlanTests(unittest.TestCase):
         self.assertIsNotNone(skel, "plan-format.md no longer exposes its skeleton")
         headings = [l for l in skel.group(1).split("\n")
                     if l.strip() and not l.startswith(("-", " ", "\t", "`", "<"))
+                    and not _re.match(r"\d+\.\s", l)
                     and "(conditional" not in l]
+        spec = importlib.util.spec_from_file_location("cp_mod", SCRIPT)
+        cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+        # From 0.64.0 the skeleton's top shows a title and two lists. They are
+        # the summary's parts, not sections, and the opening check covers them:
+        # a title is any words, and optional, since older plans have none;
+        # `You can refuse:` must stand above the `Risk:` line of a titled plan
+        # that opens with its requirement; `You act:` is there only when the
+        # human has something to do. Named exactly, so that a new line in the
+        # skeleton cannot pass as one of them.
+        top = [h for h in headings if h.startswith("#") or h.startswith("You ")]
+        self.assertEqual(["# <Title: what changes, in one plain line>", "You can refuse:",
+                          "You act:"], top)
+        self.assertTrue(cp._REFUSE.match("You can refuse:"))
+        headings = [h for h in headings if h not in top]
         # Floor lowered from 15 to 12: nine sections are now marked conditional
         # because a tier omits them, and this guard counts unconditional lines
         # only. The sanity check is that extraction found *something*, not that
         # a particular number of sections is unconditional.
         self.assertGreater(len(headings), 8, "skeleton extraction found too little")
-        spec = importlib.util.spec_from_file_location("cp_mod", SCRIPT)
-        cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
         for h in headings:
             self.assertTrue(
                 any(_re.search(rx, h, _re.I | _re.M) for _, rx in cp.REQUIRED),
@@ -1498,6 +1511,154 @@ class ApprovalProvenanceTests(unittest.TestCase):
                              + chr(10) + r.stdout)
 
 
+# The top of a plan as the format shows it from 0.64.0: a title, the
+# requirement and the intended behavior, the highest risk, then the decisions
+# the human may refuse, then the `Risk:` line. Below it, FULL_PLAN as it is.
+TITLE = "# One capture may be less than was authorized"
+_OLD_REQUIREMENT = ("Business requirement: allow one capture below the authorized amount" + NL
+                    + "Intended behavior: capture accepts 0 < amount <= authorized and moves "
+                    + "to CAPTURED" + NL)
+TITLED_PLAN = NL.join([
+    TITLE,
+    "",
+    "Business requirement: allow one capture below the authorized amount",
+    "",
+    "Intended behavior:",
+    "- A capture above zero and up to the authorized amount is accepted.",
+    "",
+    "Highest risk: the amount rule sits on a money path.",
+    "",
+    "You can refuse:",
+    "1. Business requirement, as worded above.",
+    "",
+    "",
+]) + FULL_PLAN.split(NL, 1)[1].replace(_OLD_REQUIREMENT, "", 1)
+
+
+class TitledPlanTests(unittest.TestCase):
+    """A plan may open with a title. From 0.64.0 the format shows one, then the
+    requirement and the intended behavior in plain words, then the decisions
+    the human may refuse and what they act on, then the `Risk:` line. Asked
+    for by the owner at a real gate, where the plan had no title and the
+    requirement came after some 1,400 characters of decisions.
+    """
+
+    START = GatePresentationTests.START
+    END = GatePresentationTests.END
+
+    def block(self, plan):
+        out = run(plan, ["--gate"]).stdout
+        self.assertIn(self.START, out, out)
+        return out[out.index(self.START) + len(self.START):out.index(self.END)]
+
+    def test_the_fixture_moved_the_requirement_into_the_top(self):
+        self.assertEqual(1, TITLED_PLAN.count("Business requirement:"))
+        self.assertEqual(1, TITLED_PLAN.count("Intended behavior:"))
+        self.assertLess(TITLED_PLAN.index("Intended behavior:"), TITLED_PLAN.index("Risk: normal"))
+
+    # ---------------------------------------------------------- the opening check
+    def test_a_plan_in_the_new_shape_passes(self):
+        r = run(TITLED_PLAN)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_title_of_any_length_opens_a_plan(self):
+        """Before, the first line had to be prose of 20 characters or more, so
+        a short title failed as a missing summary."""
+        for title in ("# Partial capture", "# Capture", "## Partial capture"):
+            r = run(TITLED_PLAN.replace(TITLE, title, 1))
+            self.assertEqual(r.returncode, 0, title + NL + r.stdout)
+
+    def test_a_title_does_not_stand_in_for_the_decisions(self):
+        """The opening check exists because deleting the summary went unnoticed.
+        Behind a title, the requirement and the intended behavior are not the
+        decisions: a titled plan whose top names nothing to refuse fails,
+        whether the list is gone or only its items are."""
+        for cut in ("You can refuse:" + NL + "1. Business requirement, as worded above." + NL,
+                    "1. Business requirement, as worded above." + NL):
+            plan = TITLED_PLAN.replace(cut, "", 1)
+            self.assertNotEqual(plan, TITLED_PLAN)
+            r = run(plan)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("MISSING the decisions you can refuse", r.stdout)
+
+    def test_the_list_counts_only_above_the_risk_line(self):
+        """A `You can refuse:` list written under the `Risk:` line is not in
+        the part of the plan the gate prints as its top."""
+        moved = TITLED_PLAN.replace(
+            "You can refuse:" + NL + "1. Business requirement, as worded above." + NL, "", 1
+        ).replace("Risk level:", "You can refuse:" + NL
+                  + "1. Business requirement, as worded above." + NL + NL + "Risk level:", 1)
+        r = run(moved)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("MISSING the decisions you can refuse", r.stdout)
+
+    def test_a_title_that_opens_with_a_sections_name_is_refused_as_a_title(self):
+        """Every section pattern accepts a `#` heading, so a title beginning
+        with a section's name reads as that section: `# Risk-based …`
+        satisfies the `Risk level` presence check. A plan that opens with a
+        section written as a heading has no title at all. Both are refused
+        before any other check, with the advice that fits both: a title whose
+        first words name no section. Before, the second was told its summary
+        was missing; told to reword its title, an agent would have reworded
+        the section's name. `# Risk of …` reads as a title: that pattern
+        wants a colon or a dash after the word."""
+        self.assertEqual(0, run(TITLED_PLAN.replace(TITLE, "# Risk of double capture", 1)).returncode)
+        untitled = TITLED_PLAN.replace(TITLE + NL + NL, "", 1)
+        plans = [TITLED_PLAN.replace(TITLE, title, 1) for title in (
+            "# Blocking a second capture", "# Risk-based capture limits",
+            "# Structure of the capture rule", "# ADR draft for captures")]
+        plans.append(untitled.replace("Business requirement:", "## Business requirement:", 1))
+        for plan in plans:
+            r = run(plan)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("which reads as a section, not as a title", r.stdout)
+            self.assertIn("Open the plan with a title whose first words name no section.",
+                          r.stdout)
+            self.assertNotIn("MISSING", r.stdout)
+
+    def test_an_older_plan_with_a_title_above_its_summary_still_passes(self):
+        """Six real plans open that way: a title, then the summary prose."""
+        for title in ("# Partial capture", "# One capture may be less than was authorized"):
+            r = run(title + NL + NL + FULL_PLAN)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_an_untitled_plan_still_needs_its_opening_summary(self):
+        for plan in ("Short summary." + NL + FULL_PLAN.split(NL, 1)[1],
+                     FULL_PLAN.split(NL, 1)[1],
+                     TITLED_PLAN.replace(TITLE + NL + NL, "", 1)):
+            r = run(plan)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("MISSING the decision summary", r.stdout)
+
+    # ---------------------------------------------------------- the gate
+    def test_the_gate_shows_the_title_right_under_the_plan_path(self):
+        lines = self.block(TITLED_PLAN).strip().split(NL)
+        self.assertRegex(lines[0], r"^Plan: .*\((small|medium|large)\)$")
+        self.assertEqual(["", TITLE, ""], lines[1:4])
+        self.assertNotIn("Decision summary, verbatim:", NL.join(lines))
+
+    def test_the_gate_shows_the_requirement_and_behavior_before_the_decisions(self):
+        b = self.block(TITLED_PLAN)
+        marks = (TITLE, "Business requirement: allow one capture below the authorized amount",
+                 "- A capture above zero and up to the authorized amount is accepted.",
+                 "Highest risk: the amount rule sits on a money path.", "You can refuse:",
+                 "1. Business requirement, as worded above.", "Risk: normal", "Hold-out")
+        at = [b.index(m) for m in marks]
+        self.assertEqual(sorted(at), at)
+
+    def test_an_older_plan_with_a_title_prints_it_and_its_summary_unlabelled(self):
+        b = self.block("# Partial capture" + NL + NL + FULL_PLAN)
+        lines = b.strip().split(NL)
+        self.assertEqual(["", "# Partial capture", "",
+                          "Allow one capture below the authorized amount while preserving "
+                          "over-capture rejection."], lines[1:5])
+        self.assertNotIn("Decision summary, verbatim:", b)
+
+    def test_an_untitled_plan_keeps_its_label(self):
+        lines = self.block(FULL_PLAN).strip().split(NL)
+        self.assertEqual(["", "Decision summary, verbatim:", ""], lines[1:4])
+
+
 class GateTokenTests(unittest.TestCase):
     """The revision alone cannot show the gate presentation was ever rendered:
     every run prints it, so a record can name the right revision while the
@@ -2389,9 +2550,13 @@ LANE_PLAN = FULL_PLAN.replace(
 
 
 def with_amendment(plan, *entries):
-    """The plan with an `Amendments` section, where the format puts it."""
-    return plan.replace("Business requirement:",
-                        "Amendments" + NL + NL.join(entries) + NL + "Business requirement:", 1)
+    """The plan with an `Amendments` section, where the format puts it: above
+    `Business requirement`, or, where the requirement stands in the plan's top
+    above the `Risk:` line (the format from 0.64.0), above `Risk level`."""
+    anchor = "Business requirement:"
+    if plan.index(anchor) < plan.index(NL + "Risk: "):
+        anchor = "Risk level:"
+    return plan.replace(anchor, "Amendments" + NL + NL.join(entries) + NL + anchor, 1)
 
 
 class AmendmentGateTests(unittest.TestCase):
@@ -2658,6 +2823,34 @@ class AmendmentGateTests(unittest.TestCase):
         b = self.block(self.gate(answered))
         self.assertIn("Decisions confirmed since then", b)
         self.assertIn("- The remainder's hold expires with the authorization.", b)
+        self.assertNotIn("Decision summary, verbatim:", b)
+
+    # ---------------------------------------------------------- a titled plan
+    def test_a_changed_top_of_a_titled_plan_is_shown_without_the_label(self):
+        """The title opens the top, so at a re-gate the top needs no label
+        either, and the title is printed once, as the top's first line."""
+        self.approved(TITLED_PLAN)
+        changed = with_amendment(TITLED_PLAN.replace(
+            "- A capture above zero and up to the authorized amount is accepted.",
+            "- A capture above zero and below the authorized amount is accepted."), ENTRY)
+        r = self.gate(changed)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        b = self.block(r)
+        self.assertNotIn("Decision summary, verbatim:", b)
+        self.assertEqual(1, b.count(TITLE))
+        self.assertIn("- A capture above zero and below the authorized amount is accepted.", b)
+        self.assertLess(b.index(TITLE), b.index("- A capture above zero and below"))
+        self.assertIn("Changed since then, and shown in full above: the decision summary", b)
+
+    def test_a_titled_plan_whose_top_did_not_change_is_not_shown_again(self):
+        """No title line of its own at a re-gate: the top prints only when it
+        changed, as it did before titles."""
+        self.approved(TITLED_PLAN)
+        r = self.gate(with_amendment(TITLED_PLAN, ENTRY))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        b = self.block(r)
+        self.assertIn(ENTRY, b)
+        self.assertNotIn(TITLE, b)
         self.assertNotIn("Decision summary, verbatim:", b)
 
     # ---------------------------------------------------------- the lighter lane

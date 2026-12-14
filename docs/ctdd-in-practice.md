@@ -102,7 +102,7 @@ Hold-out:
 - result: pending
 ```
 
-That's condensed; the real format has a few more required lines. On a larger change the plan also walks the flow step by step, and under each step that changes the gate shows what the tests covered before and what they newly cover.
+That's condensed; the real format has a few more required lines. A real plan opens with a title and what will change, in plain words, then lists, numbered, the decisions you can refuse and what only you can do. On a larger change the plan also walks the flow step by step, and under each step that changes the gate shows what the tests covered before and what they newly cover.
 
 **You answer the ambiguities and approve.** The gate catches a wrong direction before there's any code to anchor the argument. Two minutes here beats two hours untangling a green-but-wrong implementation later.
 

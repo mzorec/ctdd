@@ -4,6 +4,26 @@
 
 _Docs and other non-runtime edits collect here and fold into the next runtime release. Version numbers move only when the skills, scripts, or hooks change._
 
+## 0.64.0 — 2026-12-09
+
+_Trigger: pilot intent — the owner pasted the top of a real plan and said it read badly: it had no title; the intended change should come first, then what they may refuse and what they must do; and the intended behavior should read as business logic, not as code changes. Intent-born. The skill body is unchanged; `plan-format.md`'s skeleton and example open the new way._
+
+**A plan opens with a title and, in plain words, what will change**
+
+- **The top reads in a new order.** A `# ` title, one plain line; the business requirement; the intended behavior, a list of what the service will do differently and then what stays as it is, naming no type, method or file; the highest risk and every unresolved decision; `You can refuse:` and `You act:`, numbered, one item a line; then the `Risk:` line. Before, a summary of one to three sentences came first, and the requirement and the behavior followed the `Risk:` line.
+- **The gate prints the title right under the plan's path, with no label.** Everything above the `Risk:` line is printed as written, the requirement and the behavior with it, which the gate did not print before: 614 characters more on the format's example. An untitled plan prints as before, under `Decision summary, verbatim:`. After an amendment a changed top is printed the same way, a titled one without the label.
+- **The linter takes a title of any length and reads the plan from the line after it.** Where that line is not summary prose (a section, the `Risk:` line, or anything under 20 characters), the plan must list `You can refuse:` above the `Risk:` line, with at least one decision in it. A plan whose title is followed directly by its summary passes as it did, and an untitled plan still needs its opening summary.
+- **A first line that reads as a section is not taken for a title.** `# Risk-based limits` would be read as the `Risk level` section, and a plan that opens with `## Business requirement` has no title at all, so the linter refuses both and asks for a title whose first words name no section.
+
+**Measured, and not**
+
+- **Sizes.** `plan-format.md` is +626 characters, which takes the `ctdd-change` route from 52,336 to 52,962. The route ratchet moved from 52,400 to 53,000 with the owner's approval, and the reason stands beside the number. The body is 15,991. The suites count 880 passing and 1 skipped.
+- **The pilot's plans, before and after.** Run as files over copies of the pilot's 124 plan files, today's checker and the new one gave the same exits and output, lint and gate. That says nothing about the titled ones: none of the 14 gets as far as the opening check or the print in a copy. Evaluated directly, with both checkers loaded, no first line among them reads as a section, the 110 untitled plans open and print as before, and the 14 titled ones print their top as before less the label. Five of those 14 passed the opening check and now fail it: a title, then a line under 20 characters, and no `You can refuse:` list. Four are from July, and in a copy each of the five fails an earlier check first, two of them on paths that may resolve in their own repository.
+- **Probed on a copy.** 33 probes, each a rule of the linter, a line of the print or a line of the format broken or turned into its opposite, and each failed a test; two survived at first because they were too narrow, and were rewritten. The build broke two existing tests through the new format itself: a helper that put an amendment inside the new top, and the guard that every line of the skeleton is a section the linter knows, which read the title and the two lists as sections. The guard now names those three lines, and five probes of its own failed it. A read of the finished diff found what no probe could: a plan that opens with `## Business requirement` was told to reword its title, which would have led an agent to rename the section. The advice now fits both.
+- **Built by the session that designed it, on Opus, with no second agent and no cold read.**
+- **Not run.** No agent has written a plan in the new shape at work. That the behavior comes out in plain words rests on one line of the skeleton and on the example; nothing checks it.
+- **Not built.** `docs/backlog.md` has three things, with their triggers: a check for code in the intended behavior, `You act:` checked against the plan, and the skill's gate row, which still asks for the refusable decisions after a block that now lists them. Finding #64 has the counts.
+
 ## 0.63.0 — 2026-12-09
 
 _Trigger: pilot intent — the owner said a plan should show explicitly which edge cases are covered, and that the open question was the form, because the edge cases of one feature sit in more than one place. Shown them as one list by kind, the owner asked for them at each step of the flow, in plain words: what the flow covered before and what it covers new. Intent-born. The skill body is unchanged; `plan-format.md` gained one line of its skeleton, and its example was reworded._

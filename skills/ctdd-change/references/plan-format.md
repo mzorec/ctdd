@@ -12,10 +12,21 @@ Load this file only at `SKILL.md` step 5.1.
 5. Omit only the sections marked conditional.
 
 ```markdown
-<Decision summary: one to three sentences naming the proposed direction, the highest risk, and every unresolved decision.>
-Risk: <normal | high-risk> · contract: <none | additive | breaking> · ADR: <none | NNNN required> · red pause: <phased | skip> · hold-out: <not required | required: 1-3 sealed tests from human>
+# <Title: what changes, in one plain line>
+
 Business requirement:
-Intended behavior:
+
+Intended behavior: <each thing the service will do differently, in plain words, then what stays as it is. Name no type, method or file.>
+
+<The highest risk and every unresolved decision.>
+
+You can refuse:
+1. <a decision the human may refuse>
+
+You act:
+1. <something only the human can do; no list when there is nothing>
+
+Risk: <normal | high-risk> · contract: <none | additive | breaking> · ADR: <none | NNNN required> · red pause: <phased | skip> · hold-out: <not required | required: 1-3 sealed tests from human>
 
 BLOCKING - I will not guess
 Proceeding unless you object
@@ -116,10 +127,31 @@ Add a row of your own for concurrency, idempotency, duplicate delivery, persiste
 Request: `Add partial capture to the payments service.`
 
 ```markdown
-One capture below the authorized amount; over-capture still rejected. BLOCKING: the remainder's hold lifetime. Assumed: it releases at once. Gap: `settlement-batch` unpinned. Not reached: authorization. NFR: none. Residual: the expiry path rides on the hold-out. No ADR.
-Risk: normal · contract: additive · ADR: none · red pause: skip · hold-out: required: 2 sealed tests from human
+# A merchant may capture less than was authorized
+
 Business requirement: The merchant is allowed one capture below the authorized amount.
-Intended behavior: `POST /payments/{id}/capture` accepts `0 < amount <= authorizedAmount`, moves the payment to `CAPTURED`, and rejects any later capture.
+
+Intended behavior:
+- A capture is accepted for any amount above zero, up to the authorized amount.
+- The payment is then captured, and the rest of the authorization is released.
+- Any later capture on that payment is refused.
+- Zero, negative and over-authorized amounts stay rejected.
+
+Highest risk: nothing says how long the released remainder stays on hold. It is the BLOCKING question; assumed for now: it releases at once.
+
+You can refuse:
+1. Business requirement, as worded above.
+2. Gap: `settlement-batch` has no consumer contract.
+3. Not reached: authorization.
+4. NFR budgets: all unchanged.
+5. Residual risk: the expiry path rides on the hold-out.
+6. No ADR.
+
+You act:
+1. Answer the BLOCKING question.
+2. Decide the hold-out: write the 2 sealed tests, or decline.
+
+Risk: normal · contract: additive · ADR: none · red pause: skip · hold-out: required: 2 sealed tests from human
 
 BLOCKING — I will not guess
 - What happens to the released authorization remainder? Recommended answer: release it when the original authorization expires.
