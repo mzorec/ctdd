@@ -243,6 +243,49 @@ class ResumeNoteTests(unittest.TestCase):
         self.assertLessEqual(len(note), 1500)
         self.assertIn("Out of order: pins after is already there." + NL, note)
 
+    def test_a_long_finding_is_cut_in_its_verdict_and_keeps_the_human_s_decision(self):
+        """A file changed while a break was in it, left by the real
+        check-breaks, for a plan at a dated path and a file several folders
+        deep: the `Next:` line runs past what the note leaves it and is cut
+        from its end. The finding's instruction comes before check-breaks'
+        own account, so what goes is the account, never the human's decision.
+        Paths stay well under Windows' 260 characters."""
+        plan_dir = "docs/engineering/plans/2026/12"
+        stem = "2026-12-11-limit-the-length-of-a-note-on-the-public-api"
+        rel = "src/api/notes/validation/rules/limits/note_length_rule.cs"
+        plan = f"{plan_dir}/{stem}.md"
+        p = Project(self, plan_dir=plan_dir)
+        (p.root / ".ctdd.json").write_text(json.dumps({"planDir": plan_dir}), encoding="utf-8")
+        F.git_init(self, p.root)
+        p.plan(stem, "verify", F.RISKY_PLAN)
+        F.leave_journal(p.root, F.RULE_CHANGED, f"{plan_dir}/{stem}", rel)
+        self.assertLess(len(str(p.root / plan_dir / stem)) + len(".breaks.journal"), 200)
+        t = p.transcript(skill_call(), tool_call(command=f"python3 check-plan.py {plan} --gate"))
+        note = self.note(p.hook(t, source="compact"))
+        self.assertLessEqual(len(note), 1500)
+        self.assertIn(INVOKE + plan + "`", note)
+        nxt = [line for line in note.split(NL) if line.startswith("Next: ")]
+        self.assertEqual(1, len(nxt), note)
+        nxt = nxt[0]
+        self.assertTrue(nxt.endswith("…"), nxt)
+        self.assertTrue(nxt.startswith("Next: 8: a finding for the human: a file the break "
+                                       "check left broken was changed since. Stop and say "
+                                       "so. "), nxt)
+        for kept in ("Stop and say so", "--restore --force",
+                     "Which of the two is the human's to say"):
+            self.assertIn(kept, nxt)
+        self.assertRegex(nxt, F.STOPS_FOR_THE_HUMAN)
+        # Uncut, the line carries the verdict whole, the file and the journal
+        # named: that is the part the note gave up.
+        whole = subprocess.run([sys.executable, CHECK_PLAN, plan, "--next"], cwd=str(p.root),
+                               env=clean_env(), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120).stdout
+        whole = [line for line in whole.split(NL) if line.startswith("Next: ")][0]
+        self.assertTrue(whole.startswith(nxt[:-1]), (nxt, whole))
+        self.assertIn(f"What check-breaks says: a file left broken was changed since: `{rel}`",
+                      whole)
+        self.assertIn(f"Its original bytes are in {plan_dir}/{stem}.breaks.journal.", whole)
+
     # ------------------------------------------------------- when it is silent
     def test_a_session_that_never_invoked_ctdd_change_gets_nothing(self):
         self.p.plan("orders", "red")

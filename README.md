@@ -108,13 +108,14 @@ One catch worth knowing: the plan file has to be written *before* the agent ente
 
 This matters, so it gets said plainly: almost everything in this plugin is *prompted*, not enforced. A skill is prose a model chooses to follow. It is not a gate, and a model under pressure can drift from it.
 
-Six pieces are actually deterministic:
+Seven pieces are actually deterministic:
 
 - **the spec-edit hook**, when a team enables it, and even then it's advisory, not blocking;
 - **`check-plan.py`**, checks a plan for missing sections, and given a diff, mechanically contradicts a "trivial" claim when the diff actually touched tests, contracts or the settings file;
 - **`check-spec-surface.py`**, lists exactly which tests, contracts, and ADRs a diff touches, including the renames and deletions the hook can't see;
 - **`gen-authz-matrix.py`**, derives an authorization matrix from the OpenAPI contract, and with `--check`, fails CI when a new endpoint ships without its rows;
 - **`check-redstate.py`**, verifies from a captured test run that new tests were seen failing before implementation (or with `--expect-pass`, that preservation tests were seen passing);
+- **`check-breaks.py`**, on a risky change or when the human asks at the gate, breaks each line the change wrote, one at a time, and records which tests notice; a break none notices gets a test;
 - **the test suites** that pin all of the above.
 
 The only genuinely *blocking* gate in the whole workflow is Claude Code's plan mode, and that's provided by the host, not this plugin.
@@ -325,6 +326,7 @@ ctdd/
 │   ├── check-spec-surface.py          ← lists which tests/contracts/ADRs a diff touches
 │   ├── gen-authz-matrix.py            ← authz matrix from OpenAPI (--check is a CI drift gate)
 │   ├── check-redstate.py              ← verifies new tests were seen failing before implementation
+│   ├── check-breaks.py                ← breaks each line a change wrote, records which tests notice
 │   └── test_*.py                      ← each script's own test suite
 ├── evals/                             ← trigger test cases, one file per skill
 └── skills/

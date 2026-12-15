@@ -1557,7 +1557,12 @@ class CrossSkillAgreementTests(unittest.TestCase):
     # four rationale clauses paid ~175; the remainder is raised against a
     # kept specimen, the same bar as the three raises above.
     # Pilot intent (backlog.md, the owner's override) also clears the bar.
-    BODY_LIMIT_CHARS = 16_400
+    # 16,400 -> 16,420 in v0.65.0, pilot intent: the `ctdd-tests` bullet on what
+    # a quiet break needs names `check-breaks.py`, and a script named in a
+    # SKILL.md must carry its plugin-root path, 30 characters. The owner was
+    # shown a shorter last clause that fits 16,400 and chose the wording as
+    # approved, with this raise. The body is 16,419.
+    BODY_LIMIT_CHARS = 16_420
 
     # Kept as the early warning it always was, now against the proxy rather than
     # as the body limit itself.
@@ -1828,7 +1833,18 @@ class CrossSkillAgreementTests(unittest.TestCase):
     # the route from 52,336 to 52,962. The displacement on offer, cutting
     # the two sentences that describe the summary in prose, is pinned by
     # guards, and the owner took the move instead.
-    MAX_PLAN_GATED_METHODOLOGY_CHARS = 53000
+    #
+    # 53,000 — 53,050 in 0.66.0, approved by the owner on 2026-12-15 ("Build
+    # it", once told the cost: 31 over with the displacement below, 79
+    # without it). The owner asked for the plan's own judgment calls at the
+    # gate, in the shape the hand-over gives its calls, with nothing said
+    # twice. plan-format.md is +117: the sentence naming what the gate prints
+    # names `Proceeding unless you object`, and the example's two bullets,
+    # which restated its own flow, became one call with the other way. The
+    # displacement taken: the Gate presentation row no longer asks the agent
+    # to list, after the block, the refusable decisions the block has printed
+    # since 0.64.0 (-48 on the body). The route goes from 52,962 to 53,031.
+    MAX_PLAN_GATED_METHODOLOGY_CHARS = 53050
     """ctdd-tests keeps craft work (de-flaking, altitude, renaming) out of the
     plan gate, while every consumer of the diff — this script, the hook, and
     ctdd-review — reads any modified test as a changed requirement. Both are
@@ -3785,8 +3801,14 @@ class CrossSkillAgreementTests(unittest.TestCase):
         # amendments, four gates and a second pass over every test file. It is
         # bounded where `Behavior flow` is not: three bullets, which the checker
         # requires by name, plus one derived line per test file.
-        IN_FULL = {"Hold-out", "Behavior flow", "Known gaps", "Assumptions",
-                   "Uncovered or ambiguous", "Structure"}
+        # A seventh, 2026-12-15, intent-born: `Proceeding unless you object`,
+        # the plan's own judgment calls, which the owner asked to see at the
+        # gate in the shape the hand-over gives its calls. Told the cost first:
+        # in the pilot plans the list runs to about 1,300 characters at the
+        # median and 9,700 at the most, 22 calls at the most (the figure given
+        # then, 40 items, counted the bullets under a call). The set stays closed.
+        IN_FULL = {"Proceeding unless you object", "Hold-out", "Behavior flow",
+                   "Known gaps", "Assumptions", "Uncovered or ambiguous", "Structure"}
         skill = (self._skills() / "ctdd-change" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Gate presentation", skill)
         row = [l for l in skill.split(chr(10)) if l.startswith("| Gate presentation")]
@@ -3825,7 +3847,7 @@ class CrossSkillAgreementTests(unittest.TestCase):
         self.assertEqual(
             set(_re.findall(r'"([^"]+)"\)', emitted.group(1))), IN_FULL,
             "the set --gate prints in full changed; both recorded failures above "
-            "were caused by growing it, and the set is closed at six")
+            "were caused by growing it, and the set is closed at seven")
         # v0.52.0 added one more thing printed in full, and it is not a sixth
         # member of the set above: the altitude table check-plan prints at 5.4 is
         # script output, categorically like `Plan: <path> (<tier>)` already in
@@ -3852,6 +3874,45 @@ class CrossSkillAgreementTests(unittest.TestCase):
         self.assertIn("two readers", fmt)
         self.assertIn("approves from it alone", fmt)
         self.assertIn("no ceiling on how much of that a change needs", fmt)
+
+    def test_the_examples_calls_give_the_other_way_and_say_nothing_twice(self):
+        """0.66.0, intent-born: the gate prints `Proceeding unless you object`,
+        and the owner asked for it in the shape the hand-over gives its calls -
+        the choice, the other way, what follows - with nothing said twice.
+        Nothing checks the shape of a real plan's list, and the example is what
+        agents copy, so the example is pinned: numbered calls, each giving the
+        other way, none of which the checker's repeat note names. Until then
+        its two bullets each said a step of its own flow again. The sentence
+        naming what the gate prints in full names it in the script's order."""
+        import importlib.util
+        import re as _re
+        fmt = (self._skills() / "ctdd-change" / "references"
+               / "plan-format.md").read_text(encoding="utf-8")
+        example = _re.search(r"## Complete example.*?```markdown\n(.*?)```", fmt, _re.S).group(1)
+        lines = example.split(chr(10))
+        at = lines.index("Proceeding unless you object")
+        calls = []
+        for line in lines[at + 1:]:
+            if not line.strip():
+                break
+            calls.append(line)
+        self.assertTrue(calls, "the example's list of calls is empty")
+        for n, call in enumerate(calls, 1):
+            self.assertTrue(call.startswith(f"{n}. "), f"not numbered in order: {call!r}")
+            self.assertIn("The other way", call, f"names no other way: {call!r}")
+        spec = importlib.util.spec_from_file_location(
+            "cp_calls", self._skills().parent / "scripts" / "check-plan.py")
+        cp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cp)
+        self.assertEqual([], cp.proceeding_repeats(example),
+                         "the example's calls say again what the plan already says")
+        sec = fmt.split("## Gate-visible sections", 1)[1].split("##", 1)[0]
+        printed = [l for l in sec.split(chr(10)) if "go to `stdout` in full" in l]
+        self.assertEqual(len(printed), 1, "the printed-in-full sentence moved")
+        self.assertEqual([label for _key, label in cp._GATE_SECTIONS],
+                         _re.findall(r"`([^`]+)`", printed[0].split("go to")[0]),
+                         "the format names the sections the gate prints in full in "
+                         "another order than the script prints them")
 
     def test_review_discriminators_are_in_the_body_not_the_unloaded_rationale(self):
         """ctdd-review marks `references/rationale.md` do-not-load, and the v0.23.0

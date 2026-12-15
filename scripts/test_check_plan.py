@@ -5,6 +5,7 @@ exemption, the newline bypass fix, and the new trivial-vs-diff cross-check.
 Run:  python3 scripts/test_check_plan.py   (or via pytest)
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -13,8 +14,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = str(Path(__file__).resolve().parent / "check-plan.py")
 NL = chr(10)
@@ -1510,6 +1513,19 @@ class ApprovalProvenanceTests(unittest.TestCase):
                              message + " is a typed message and must pass:"
                              + chr(10) + r.stdout)
 
+    def test_the_break_check_choices_are_labels_like_the_other_three(self):
+        """From 0.65.0 the gate offers a fourth choice, with the break check or
+        without it, and that choice is an approval. Clicked, it reads the same
+        as a selector resolving on a default, so it has to say how it arrived."""
+        for label in ("approve, with the break check", "Approve, without the break check."):
+            r = self.record(label)
+            self.assertEqual(r.returncode, 1, label + chr(10) + r.stdout)
+            self.assertIn("option label", r.stdout)
+        for said in ('approve, with the break check" (selected at the gate)',
+                     'approve, without the break check" (typed at the gate)'):
+            r = self.record(said)
+            self.assertEqual(r.returncode, 0, said + chr(10) + r.stdout)
+
 
 # The top of a plan as the format shows it from 0.64.0: a title, the
 # requirement and the intended behavior, the highest risk, then the decisions
@@ -2331,7 +2347,11 @@ class SessionDefectTests(unittest.TestCase):
         self.assertEqual(g.returncode, 0, g.stdout)
         block = g.stdout[g.stdout.index("---- gate presentation"):]
         self.assertIn("Hold-out: not required", block)
-        self.assertNotIn("see the section below", block)
+        # From 0.66.0 the gate prints the list, and the bullet is one of its
+        # calls there; the section the block prints is still the label.
+        calls, hold = block.split("Hold-out: not required", 1)
+        self.assertIn("- Hold-out: see the section below.", calls)
+        self.assertNotIn("see the section below", hold)
 
     def test_directory_names_in_prose_are_not_file_list_entries(self):
         plan = FULL_PLAN.replace(
@@ -2682,8 +2702,8 @@ class AmendmentGateTests(unittest.TestCase):
         head = [f"Plan: p.md (large) — what changed since revision {rev}, which you approved",
                 "", "Amendments since then:", entry, "",
                 f"Otherwise unchanged since revision {rev}: the decision summary, the `Risk:` "
-                "line, Hold-out, Behavior flow, Known gaps, Assumptions, Uncovered or "
-                "ambiguous, Structure.", "",
+                "line, Proceeding unless you object, Hold-out, Behavior flow, Known gaps, "
+                "Assumptions, Uncovered or ambiguous, Structure.", "",
                 "Tests: unchanged since then — the same 4 new-behavior and 4 preservation "
                 "test names, with the same `covers:` lines. After approval, verification is "
                 "scoped to what this amendment touches, and the whole verification still runs "
@@ -4311,6 +4331,1716 @@ class AsBuiltTests(unittest.TestCase):
         self.assertNotIn("Judgment calls to review", r.stdout)
 
 
+# ------------------------------------------------------------ the break check
+# 0.65.0, the owner's decision: a plan marked `high-risk` owes the break check,
+# and any other plan owes it when the human asks. The gate says which and
+# offers the other choice, `--next` names the step, and `--as-built` asks for
+# the results. The plan carries no field for it: the human's word is a line in
+# the approval log. Every sentence a reader acts on is asserted whole.
+RISKY_PLAN = NEXT_PLAN.replace("Risk: normal ·", "Risk: high-risk ·")
+RISKY_FULL = FULL_PLAN.replace("Risk: normal ·", "Risk: high-risk ·")
+RISKY_LANE = LANE_PLAN.replace("Risk: normal ·", "Risk: high-risk ·")
+BREAK_WHAT = ("Once the tests are green, each line of logic the change wrote is broken once to see "
+              "whether a test notices. A break no test notices gets a test, written without asking "
+              "you again and shown in the as-built block. In a trial this added about a sixth to "
+              "the agent's working time.")
+GATE_RISKY = ("Break check: planned, because this plan is marked high-risk. " + BREAK_WHAT
+              + ' To leave it out, choose "approve, without the break check".')
+GATE_NORMAL = ('Break check: not planned, because this plan is not marked high-risk. To have it '
+               'anyway, choose "approve, with the break check". ' + BREAK_WHAT)
+# A delta whose `Risk:` line did not change says it in one line.
+SHORT_RISKY = ('Break check: planned, because this plan is marked high-risk. To leave it out, '
+               'choose "approve, without the break check".')
+SHORT_NORMAL = ('Break check: not planned, because this plan is not marked high-risk. To have it '
+                'anyway, choose "approve, with the break check".')
+GATE_ASKED = "Break check: planned, as you asked."
+GATE_DECLINED = "Break check: left out, as you said."
+OFFER_WITH = ('check-plan: offer "approve, with the break check" as a fourth choice beside '
+              'approve, approve with changes and reject. It approves the plan as approve does. '
+              'If the human chooses it, or asks for the break check at any later stop, also '
+              'append to p.approval.log: Break check asked for by: "<their message>"')
+OFFER_WITHOUT = ('check-plan: offer "approve, without the break check" as a fourth choice beside '
+                 'approve, approve with changes and reject. It approves the plan as approve '
+                 'does. If the human chooses it, or says at any later stop to leave the break '
+                 'check out, also append to p.approval.log: Break check declined by: "<their '
+                 'message>"')
+# In a delta the line before the offer lets the agent carry on without a stop.
+DELTA_OFFER_WITH = OFFER_WITH.replace("check-plan: offer", "check-plan: if you stop for approval "
+                                      "of this block, offer", 1)
+DELTA_OFFER_WITHOUT = OFFER_WITHOUT.replace("check-plan: offer", "check-plan: if you stop for "
+                                            "approval of this block, offer", 1)
+# A risky plan first approved at a gate that never named the check.
+GATE_OLD = ('Break check: not planned, because this plan was first approved before the gate '
+            'named the break check. To have it anyway, choose "approve, with the break check". '
+            + BREAK_WHAT)
+ASKED = 'Break check asked for by: "run the break check on this one too"'
+DECLINED = 'Break check declined by: "leave the break check out"'
+BREAK_BULLET = ("- The break check: under `How I built it`, one bullet saying how many breaks ran "
+                "and how many a test noticed, then each test it added and the rule that test now "
+                "protects. Each break answered as `nothing can notice` is a call: say what was "
+                "broken and why nothing outside the code can see it.")
+COVERED = ("The plan's approval covers the tests it calls for: write them without asking again "
+           "and name them in the as-built block.")
+# The verdicts `check-breaks.py --verify` ends on, as its contract gives them.
+VERDICT_RUNNING = ("check-breaks: a run of this plan's breaks is in progress; its record is not "
+                   "final until it ends.")
+VERDICT_BROKEN = ("check-breaks: a file is still broken: an interrupted run left p.breaks.journal. "
+                  "Run `--restore`, then this again.")
+VERDICT_NO_LIST = ("check-breaks: no list of breaks yet. Write p.breaks.txt, then run this again."
+                   + NL + NL + "What this checks. The tests are green, so they agree with the code.")
+VERDICT_OPEN = "check-breaks: 3 breaks: 2 noticed, 1 open (1 quiet). Not every break is answered."
+VERDICT_CLEAN = "check-breaks: 3 breaks: 3 noticed. Every break is answered."
+# The two journals nothing can put back without the human's say.
+# In the words `journal_verdict` in check-breaks prints, for a plan at a dated
+# path and a file several folders deep: longer than a line is usually cut at.
+DEEP_JOURNAL = "docs/plans/2026/12/2026-12-11-note-length-limit-for-the-public-api.breaks.journal"
+VERDICT_CHANGED = ("check-breaks: a file left broken was changed since: "
+                   "`src/api/notes/validation/rules/note_length_rule.cs`, left broken by break 4, "
+                   "holds neither the broken text nor its original, so nothing has put it back. "
+                   f"Its original bytes are in {DEEP_JOURNAL}.")
+VERDICT_UNUSABLE = (f"check-breaks: a journal cannot be used: {DEEP_JOURNAL} does not hold the "
+                    f"bytes its own hash names. A file may still hold a broken line; nothing was "
+                    f"written.")
+# A Next line that tells the agent to stop for the human. "9.1 owes no stop"
+# is not one.
+STOPS_FOR_THE_HUMAN = re.compile(r"\b[Ss]top (?:for|at|and|on)\b")
+
+
+def breaks_command(plan="p.md"):
+    """How `--next` tells the agent to run check-breaks: by its path beside
+    check-plan, since no skill text names it, and the plan's path quoted."""
+    return f'python3 "{Path(SCRIPT).resolve().parent.as_posix()}/check-breaks.py" "{plan}"'
+
+
+def load_checker(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def git_init(test, folder):
+    """Make `folder` a git work tree. `check-breaks.py` breaks files only in
+    one, and says so instead of a verdict anywhere else."""
+    try:
+        r = subprocess.run(["git", "init", "-q", str(folder)], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is None or r.returncode != 0:
+        test.skipTest("git is not available to make a work tree")
+
+
+# A journal as the real check-breaks writes one, for break 1 of `src/rule.txt`.
+# Its shape is that script's own: a journal made up here once read as a file
+# still broken, and reads as a journal that cannot be used since `--verify`
+# judges it.
+RULE_ORIGINAL, RULE_BROKEN = b"limit = 500\n", b"limit = 501\n"
+RULE_CHANGED = b"limit = 501\n# a line someone else wrote meanwhile\n"
+
+
+def leave_journal(folder, held, name="p", rel="src/rule.txt"):
+    """Leave the journal of break 1 beside the plan `<name>.md` in `folder`,
+    and the file `rel` holding `held`, as a run that ended there would. Both
+    may lie folders deep. Returns the journal's bytes."""
+    folder = Path(folder)
+    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+    (folder / rel).write_bytes(held)
+    spec = importlib.util.spec_from_file_location(
+        "check_breaks_writes_the_journal", str(Path(SCRIPT).parent / "check-breaks.py"))
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    journal = folder / f"{name}.breaks.journal"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    real.write_journal(str(journal), types.SimpleNamespace(
+        rel=rel, original=RULE_ORIGINAL, broken=RULE_BROKEN), 1)
+    return journal.read_bytes()
+
+
+class BreakCheckReaderTests(unittest.TestCase):
+    """`break_check` is the one reading of whether a plan owes the check."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        self.cp = load_checker("check_plan_break_reader")
+
+    def owes(self, plan, log=None):
+        (self.dir / "p.md").write_text(plan, encoding="utf-8", newline=NL)
+        if log is not None:
+            (self.dir / "p.approval.log").write_text(log, encoding="utf-8", newline=NL)
+        found = self.cp.break_check(str(self.dir / "p.md"), self.cp.strip_fences(plan))
+        self.assertEqual(["owed", "why", "word"], sorted(found))
+        return found["owed"], found["why"], found["word"]
+
+    def test_a_plan_marked_high_risk_owes_it_and_no_other_does(self):
+        self.assertEqual((True, "this plan is marked high-risk", None), self.owes(RISKY_PLAN))
+        self.assertEqual((False, "this plan is not marked high-risk", None), self.owes(NEXT_PLAN))
+
+    def test_risk_is_what_the_tier_reads_and_nothing_else(self):
+        """The categorical line, as `plan_tier` reads it: `high-risk` in the
+        `Risk level` section is prose and makes neither the tier nor the check."""
+        prose = NEXT_PLAN.replace("Risk level: normal — money path",
+                                  "Risk level: high-risk — money path")
+        self.assertNotEqual(prose, NEXT_PLAN)
+        self.assertFalse(self.owes(prose)[0])
+        self.assertNotEqual("large", self.cp.plan_tier(self.cp.strip_fences(prose)))
+        self.assertEqual("large", self.cp.plan_tier(self.cp.strip_fences(RISKY_PLAN)))
+
+    def test_the_humans_word_decides_and_the_last_line_wins(self):
+        self.assertEqual((True, "the human asked for it", "asked"),
+                         self.owes(NEXT_PLAN, ASKED + NL))
+        self.assertEqual((False, "the human declined it", "declined"),
+                         self.owes(RISKY_PLAN, DECLINED + NL))
+        self.assertEqual((False, "the human declined it", "declined"),
+                         self.owes(NEXT_PLAN, ASKED + NL + DECLINED + NL))
+        self.assertEqual((True, "the human asked for it", "asked"),
+                         self.owes(RISKY_PLAN, DECLINED + NL + RELEASE + NL + ASKED + NL))
+
+    def test_the_word_is_read_as_strictly_as_a_release(self):
+        for line in ("  " + ASKED, chr(9) + ASKED, ASKED.upper(),
+                     'break  check  asked  for  by : "yes"'):
+            self.assertEqual("asked", self.owes(NEXT_PLAN, RELEASE + NL + line + NL)[2], line)
+        # A word mid-line is no word. Not inside an `Approved by:` line,
+        # which would also be an approval, and one given before 0.65.0.
+        for line in ('Pause released by: "go"; Break check asked for by: "yes"',
+                     '- Break check declined by: "no"',
+                     '> Break check declined by: "no"',
+                     'Break check asked by: "yes"',
+                     'Break check was declined by: "no"'):
+            self.assertEqual((True, "this plan is marked high-risk", None),
+                             self.owes(RISKY_PLAN, line + NL), line)
+
+    def test_an_amendment_does_not_cancel_a_word_given(self):
+        self.owes(RISKY_PLAN, DECLINED + NL)
+        amended = with_amendment(RISKY_PLAN.replace("500 pass", "500 and fewer pass"),
+                                 "- A1. Old: 500 pass. New: 500 and fewer pass.")
+        self.assertEqual((False, "the human declined it", "declined"), self.owes(amended))
+
+    def test_a_plan_read_from_stdin_has_no_word_to_read(self):
+        """`-` has no approval log beside it, whatever lies in the folder."""
+        here = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, here)
+        rev = self.cp.plan_revision(self.cp.strip_fences(RISKY_PLAN))
+        (self.dir / "-.approval.log").write_text(
+            DECLINED + NL + approval_line(rev, self.cp.gate_token(rev, 1)) + NL
+            + approval_line(rev, self.cp.gate_token(rev, 2)) + NL, encoding="utf-8")
+        found = self.cp.break_check("-", self.cp.strip_fences(RISKY_PLAN))
+        self.assertEqual({"owed": True, "why": "this plan is marked high-risk", "word": None},
+                         found)
+        self.assertIsNone(self.cp.approval_era("-"))
+        self.assertFalse(self.cp.gate_seen("-"))
+
+
+class BreakCheckGateTests(unittest.TestCase):
+    """The gate says, under the `Risk:` line, whether the check is planned,
+    and before anything is approved it tells the agent to offer the other
+    choice. Neither moves the revision, the token or the copies kept."""
+
+    START, END = GatePresentationTests.START, GatePresentationTests.END
+    setUp = AmendmentGateTests.setUp
+    run_plan = AmendmentGateTests.run_plan
+    gate = AmendmentGateTests.gate
+    block = AmendmentGateTests.block
+    record = AmendmentGateTests.record
+    approved = AmendmentGateTests.approved
+
+    def tearDown(self):
+        shutil.rmtree(str(self.dir), True)
+
+    def lines(self, r):
+        return self.block(r).split(NL)
+
+    def under_risk(self, r):
+        lines = self.lines(r)
+        at = next(i for i, l in enumerate(lines) if l.startswith("Risk: "))
+        return lines[at + 1:at + 4]
+
+    @staticmethod
+    def last_line(r):
+        return [l for l in r.stdout.split(NL) if l.strip()][-1]
+
+    def test_a_first_gate_says_it_is_not_planned_and_offers_it(self):
+        r = self.gate(FULL_PLAN)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual(["", GATE_NORMAL, ""], self.under_risk(r))
+        self.assertEqual(OFFER_WITH, self.last_line(r))
+        self.assertNotIn(OFFER_WITH, self.block(r))
+        self.assertNotIn("without the break check", r.stdout)
+
+    def test_a_first_gate_on_a_high_risk_plan_plans_it_and_offers_to_leave_it_out(self):
+        r = self.gate(RISKY_FULL)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual(["", GATE_RISKY, ""], self.under_risk(r))
+        self.assertEqual(OFFER_WITHOUT, self.last_line(r))
+        self.assertNotIn('"approve, with the break check"', r.stdout)
+
+    def test_a_word_given_is_said_back_and_nothing_is_offered(self):
+        for plan, word, said in ((FULL_PLAN, ASKED, GATE_ASKED),
+                                 (RISKY_FULL, DECLINED, GATE_DECLINED),
+                                 (RISKY_FULL, ASKED, GATE_ASKED)):
+            self.log.write_text(word + NL, encoding="utf-8")
+            r = self.gate(plan)
+            self.assertEqual(0, r.returncode, r.stdout)
+            self.assertEqual(["", said, ""], self.under_risk(r), word)
+            self.assertNotIn("as a fourth choice", r.stdout)
+
+    def test_a_full_block_after_an_approval_names_the_choice_and_so_offers_it(self):
+        """The offer follows the block: a full block shown again after an
+        approval names the fourth choice to the human, so the agent is told
+        what to do with it."""
+        self.approved(RISKY_FULL)
+        r = self.gate(RISKY_FULL)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual(["", GATE_RISKY, ""], self.under_risk(r))
+        self.assertEqual(OFFER_WITHOUT, self.last_line(r))
+
+    def test_in_a_delta_the_offer_is_for_the_stop_and_in_a_full_block_it_is_not(self):
+        """A delta's line before the offer lets the agent carry on without a
+        stop, so the offer there says it is for the stop; the rest of it is
+        the full block's, word for word."""
+        first = self.gate(FULL_PLAN)
+        self.assertEqual('check-plan: offer "approve, with the break check" as a fourth choice '
+                         'beside approve, approve with changes and reject. It approves the plan '
+                         'as approve does.', self.last_line(first).split(" If the human")[0])
+        delta = self.gate(with_amendment(FULL_PLAN, ENTRY))
+        lead = "check-plan: if you stop for approval of this block, offer "
+        self.assertTrue(self.last_line(delta).startswith(lead + '"approve, with the break check" '
+                                                         'as a fourth choice beside approve,'),
+                        self.last_line(delta))
+        self.assertEqual(self.last_line(first)[len("check-plan: offer "):],
+                         self.last_line(delta)[len(lead):])
+        self.gate(RISKY_FULL)
+        delta = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertEqual(DELTA_OFFER_WITHOUT, self.last_line(delta))
+
+    def test_the_word_moves_neither_the_revision_the_token_nor_the_copies_kept(self):
+        first = self.gate(FULL_PLAN)
+        rev = re.search(r"plan revision ([0-9a-f]{12})", first.stdout).group(1)
+        tok = re.search(r"Gate token: ([0-9a-f]{8})", first.stdout).group(1)
+        shown = (self.dir / "p.gate-shown.md").read_text(encoding="utf-8")
+        self.assertEqual(FULL_PLAN, shown)
+        self.log.write_text(ASKED + NL, encoding="utf-8")
+        second = self.gate(FULL_PLAN)
+        self.assertIn(f"plan revision {rev}", second.stdout)
+        self.assertIn(f"Gate token: {tok}", second.stdout)
+        self.assertEqual(shown, (self.dir / "p.gate-shown.md").read_text(encoding="utf-8"))
+        self.assertEqual(shown, (self.dir / "p.gate-base.md").read_text(encoding="utf-8"))
+        # The two blocks differ in the paragraph and nowhere else.
+        one, two = self.lines(first), self.lines(second)
+        self.assertEqual([GATE_NORMAL], [l for l in one if l not in two])
+        self.assertEqual([GATE_ASKED], [l for l in two if l not in one])
+        self.record(second)
+        verified = self.run_plan("--approval", "p.approval.log")
+        self.assertEqual(0, verified.returncode, verified.stdout)
+
+    def test_after_an_approval_the_delta_leaves_it_out_while_the_risk_line_stands(self):
+        """What a later delta compares is the plan, and the paragraph is not
+        part of it: a word given after the approval changes no part of it."""
+        rev = self.approved(FULL_PLAN)
+        with open(self.log, "a", encoding="utf-8") as fh:
+            fh.write(ASKED + NL)
+        r = self.gate(with_amendment(FULL_PLAN, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        b = self.block(r)
+        self.assertNotIn("Break check", b)
+        self.assertIn(f"Otherwise unchanged since revision {rev}: the decision summary, the "
+                      f"`Risk:` line, Proceeding unless you object, Hold-out, Behavior flow,", b)
+        self.assertNotIn("as a fourth choice", r.stdout)
+
+    def test_after_an_approval_a_delta_that_does_not_name_the_choice_offers_nothing(self):
+        """No word given, and the `Risk:` line stands: the block says nothing
+        of the break check, so the agent is told to offer nothing."""
+        self.approved(RISKY_FULL)
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertNotIn("Break check", self.block(r))
+        self.assertNotIn("as a fourth choice", r.stdout)
+
+    def test_a_changed_risk_line_brings_the_paragraph_back_under_it(self):
+        self.approved(FULL_PLAN)
+        risky = "- A2, at the gate. Old: risk normal. New: risk high-risk."
+        moved = RISKY_FULL.replace("Assumptions:" + NL + "- y", "Assumptions:" + NL + "- y2")
+        r = self.gate(with_amendment(moved, ENTRY, risky))
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.lines(r)
+        risk = next(l for l in RISKY_FULL.split(NL) if l.startswith("Risk: "))
+        at = lines.index(risk)
+        self.assertEqual(["", GATE_RISKY, "", "Assumptions:", "- y2"], lines[at + 1:at + 6])
+        self.assertIn("Changed since then, and shown in full above: the `Risk:` line, "
+                      "Assumptions.", lines)
+        # The block names the fourth choice, so the agent is told to offer it.
+        self.assertEqual(DELTA_OFFER_WITHOUT, self.last_line(r))
+        with open(self.log, "a", encoding="utf-8") as fh:
+            fh.write(DECLINED + NL)
+        r = self.gate(with_amendment(moved, ENTRY, risky))
+        lines = self.lines(r)
+        self.assertEqual(["", GATE_DECLINED, ""], lines[lines.index(risk) + 1:lines.index(risk) + 4])
+        self.assertNotIn("as a fourth choice", r.stdout)
+
+    def test_before_any_approval_a_changed_risk_line_carries_the_whole_paragraph(self):
+        self.gate(FULL_PLAN)
+        risky = "- A2, at the gate. Old: risk normal. New: risk high-risk."
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY, risky))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn("Changed since then, and shown in full above: the `Risk:` line.",
+                      self.lines(r))
+        self.assertEqual(["", GATE_RISKY, ""], self.under_risk(r))
+        self.assertNotIn(SHORT_RISKY, self.lines(r))
+        self.assertEqual(DELTA_OFFER_WITHOUT, self.last_line(r))
+
+    def test_before_any_approval_the_delta_says_it_short_where_the_risk_line_would_stand(self):
+        """No `Risk:` line prints in a delta whose line did not change, so one
+        line stands where it would, after the entries and before the parts,
+        without the explanation the human was shown in full."""
+        self.gate(FULL_PLAN)
+        r = self.gate(with_amendment(FULL_PLAN, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.lines(r)
+        at = lines.index(SHORT_NORMAL)
+        self.assertEqual([ENTRY, "", SHORT_NORMAL, ""], lines[at - 2:at + 2])
+        self.assertTrue(lines[at + 2].startswith("Otherwise unchanged since revision "),
+                        lines[at + 2])
+        self.assertNotIn(BREAK_WHAT, self.block(r))
+        self.assertEqual(DELTA_OFFER_WITH, self.last_line(r))
+        self.gate(FULL_PLAN)
+        lines = self.lines(self.gate(with_amendment(
+            FULL_PLAN.replace("Assumptions:" + NL + "- y", "Assumptions:" + NL + "- y2"), ENTRY)))
+        at = lines.index(SHORT_NORMAL)
+        self.assertEqual([ENTRY, "", SHORT_NORMAL, "", "Assumptions:"], lines[at - 2:at + 3])
+        self.gate(RISKY_FULL)
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertIn(SHORT_RISKY, self.lines(r))
+        self.assertNotIn(BREAK_WHAT, self.block(r))
+        self.assertEqual(DELTA_OFFER_WITHOUT, self.last_line(r))
+
+    def test_a_word_reads_the_same_in_a_short_delta(self):
+        self.gate(RISKY_FULL)
+        self.log.write_text(DECLINED + NL, encoding="utf-8")
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn(GATE_DECLINED, self.lines(r))
+        self.assertNotIn("as a fourth choice", r.stdout)
+
+
+class BreakCheckNextTests(unittest.TestCase):
+    """`--next` names the break check between the green tests and 8.3, and
+    reads it from `check-breaks.py --verify` and nothing else. Run in this
+    process, with that sibling's `main` standing in for each verdict its
+    contract names, so that every state can be reached without a run."""
+
+    STEPS = NextStepTests.STEPS
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for var in ("CTDD_LAYERS", "CTDD_HARNESSES", "CLAUDE_PROJECT_DIR"):
+            os.environ.pop(var, None)
+        here = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, here)
+        self.plan = str(self.dir / "p.md")
+        self.cp = load_checker("check_plan_break_next")
+        real = self.cp._load_breaks()
+        self.calls, self.verdict = [], None
+
+        def verify(argv):
+            self.calls.append(list(argv))
+            if isinstance(self.verdict, BaseException):
+                raise self.verdict
+            code, said = self.verdict
+            print(said)
+            return code
+        stand_in = types.SimpleNamespace(main=verify, read_record=real.read_record)
+        self.cp._load_breaks = lambda: stand_in
+
+    def put(self, name, text):
+        (self.dir / name).write_text(text, encoding="utf-8", newline=NL)
+
+    def reach(self, upto, plan, *words):
+        """What a change has once every step up to `upto` is done, with the
+        approval written as `--gate` would have it written."""
+        for old in self.dir.iterdir():
+            old.unlink()
+        self.put("p.md", plan)
+        done = self.STEPS[:self.STEPS.index(upto) + 1] if upto else ()
+        if "approval" in done:
+            rev = self.cp.plan_revision(self.cp.strip_fences(plan))
+            self.put("p.approval.log", f'Approved by: "approve" (typed at the gate); plan: '
+                                       f'p.md@{rev}; gate-token: '
+                                       f'{self.cp.gate_token(rev, getattr(self, "era", 2))}' + NL)
+        if "pins" in done:
+            self.put("p.pinstate.log", PIN_GREEN)
+        if "red" in done:
+            self.put("p.redstate.log", NEW_RED)
+        if "prered" in done:
+            self.put("p.prered.diff", "diff --git a/tests/a_tests.cs b/tests/a_tests.cs" + NL)
+        if "intended" in done:
+            self.put("p.md", plan + INTENDED)
+        if "release" in done:
+            words = (RELEASE,) + words
+        if words:
+            with open(self.dir / "p.approval.log", "a", encoding="utf-8", newline=NL) as fh:
+                fh.write(NL.join(words) + NL)
+        if "verify" in done:
+            self.put("p.verify.log", "build: ok" + NL + NEW_GREEN + PIN_GREEN)
+        if "pins-after" in done:
+            self.put("p.pinstate-after.log", PIN_GREEN)
+        if "packet" in done:
+            self.put("p.packet.md", "Business requirement: allow the lower amount" + NL)
+
+    def at(self, verdict=None):
+        """(stop, Evidence line, Next line) where the change now stands."""
+        self.verdict = verdict
+        found = self.cp.next_step(self.plan)
+        self.assertIn(found["stop"], self.cp.STOPS)
+        evidence, nxt = self.cp.next_lines(found)
+        return found["stop"], evidence, nxt
+
+    def tail(self):
+        return (f" The break check: once the tests are green, run {breaks_command(self.plan)} and "
+                f"do what it prints. {COVERED} A run can take ten minutes: give the call that "
+                f"long, or run it in the background.")
+
+    # ------------------------------------------------------------ one row
+    def test_an_ordinary_plan_has_no_item_and_reads_as_it_did(self):
+        self.reach("release", NEXT_PLAN)
+        _stop, evidence, nxt = self.at()
+        rev = self.cp.plan_revision(self.cp.strip_fences(NEXT_PLAN))
+        self.assertEqual(f"Evidence: plan ✓ · approval ✓ {rev} · pins before ✓ · red state ✓ · "
+                         f"pre-red diff ✓ · Intended change ✓ · release recorded ✓ · "
+                         f"verification ✗ · pins after ✗ · packet ✗", evidence)
+        self.assertEqual("Next: 8: implement what the human released, then 8.3: run the "
+                         "verification and save it to p.verify.log.", nxt)
+        self.assertEqual([], self.calls, "an ordinary plan ran check-breaks")
+
+    def test_owed_and_unfinished_it_comes_before_8_3_in_each_pause_mode(self):
+        for pause, upto, said, stop in (
+                ("pause", "release", "8: implement what the human released, then", "none"),
+                ("skip", "red", "8: implement what the plan approves, then", "none"),
+                ("phased", "release", "8: implement through phase 1, the last one released, "
+                                      "and stop at its checkpoint (8.7) unless it is already "
+                                      "waiting there; when no phase remains,", "phase")):
+            self.reach(upto, RISKY_PLAN.replace("red pause: pause", "red pause: " + pause))
+            got, evidence, nxt = self.at((1, VERDICT_NO_LIST))
+            self.assertIn(" · break check ✗ · verification ✗ · ", evidence, pause)
+            self.assertEqual(f"Next: {said} the break check, then 8.3: run the verification and "
+                             f"save it to p.verify.log." + self.tail(), nxt)
+            self.assertEqual(stop, got, pause)
+
+    def test_a_running_check_says_how_to_tell_it_has_ended(self):
+        """The stop hook appends "Carry on without waiting." to this line, so
+        it does not say to wait: it says how to tell the run has ended and
+        what not to start meanwhile."""
+        for upto in ("release", "verify"):
+            self.reach(upto, RISKY_PLAN)
+            stop, evidence, nxt = self.at((1, VERDICT_RUNNING))
+            self.assertIn("break check ✗", evidence)
+            self.assertTrue(nxt.startswith(
+                f"Next: 8: the break check is still running; {breaks_command(self.plan)} "
+                f"--verify says when it has ended. Run --next again then, and start nothing "
+                f"that builds or tests this checkout before."), nxt)
+            self.assertNotIn("Wait", nxt)
+            self.assertEqual("none", stop)
+
+    def test_a_file_left_broken_is_flagged_on_a_plan_that_does_not_owe_it(self):
+        """A line broken on purpose that no test notices must not reach the
+        hand-over unseen, owed check or not. Such a plan is only put back."""
+        for plan, words in ((NEXT_PLAN, ()), (RISKY_PLAN, (DECLINED,))):
+            self.reach("release", plan, *words)
+            self.put("p.breaks.journal", "{}" + NL)
+            stop, evidence, nxt = self.at((1, VERDICT_BROKEN))
+            self.assertIn("release recorded ✓ · break check ✗ · verification ✗", evidence)
+            self.assertEqual(f"Next: 8: an interrupted run of the break check left a file "
+                             f"broken. Run {breaks_command(self.plan)} --restore.", nxt)
+            self.assertEqual("none", stop)
+            stop, _evidence, nxt = self.at((1, VERDICT_RUNNING))
+            self.assertTrue(nxt.startswith("Next: 8: the break check is still running; "), nxt)
+            self.assertEqual("none", stop)
+        self.reach("packet", NEXT_PLAN)
+        self.put("p.breaks.journal", "{}" + NL)
+        stop, _evidence, nxt = self.at((1, VERDICT_BROKEN))
+        self.assertTrue(nxt.startswith(f"Next: 8: an interrupted run of the break check left a "
+                                       f"file broken. Run {breaks_command(self.plan)} "
+                                       f"--restore. Out of order: "), nxt)
+        self.assertEqual("none", stop)
+        self.reach("release", NEXT_PLAN.replace("red pause: pause", "red pause: phased"))
+        self.put("p.breaks.journal", "{}" + NL)
+        self.assertEqual("phase", self.at((1, VERDICT_BROKEN))[0])
+
+    def finding(self, verdict):
+        """The `Next:` line for a journal nothing can put back: the
+        instruction first, then the verdict, each once."""
+        said = verdict[len("check-breaks: "):]
+        if verdict == VERDICT_CHANGED:
+            return (f"Next: 8: a finding for the human: a file the break check left broken was "
+                    f"changed since. Stop and say so. {breaks_command(self.plan)} --restore "
+                    f"--force writes the original back over that change; to keep the change, "
+                    f"undo the break by hand and delete the journal. Which of the two is the "
+                    f"human's to say. What check-breaks says: {said}")
+        return (f"Next: 8: a finding for the human: the break check cannot use its journal. "
+                f"Stop and say so. What check-breaks says: {said}")
+
+    def test_a_journal_nothing_can_put_back_is_a_finding_for_the_human(self):
+        """A file changed since it was broken, or a journal that cannot be
+        read: what to do is the human's to say, owed check or not, and under
+        `phased` too, where the files cannot tell a checkpoint from the middle
+        of a phase."""
+        for code, verdict, note in ((1, VERDICT_CHANGED, "a broken file was changed since"),
+                                    (2, VERDICT_UNUSABLE, "a journal cannot be used")):
+            for pause in ("pause", "skip", "phased"):
+                for plan, words in ((RISKY_PLAN, ()), (NEXT_PLAN, ()), (RISKY_PLAN, (DECLINED,)),
+                                    (NEXT_PLAN, (ASKED,))):
+                    for upto in ("red" if pause == "skip" else "release", "verify"):
+                        state = (note, pause, plan is RISKY_PLAN, words, upto)
+                        self.reach(upto, plan.replace("red pause: pause", "red pause: " + pause),
+                                   *words)
+                        self.put("p.breaks.journal", "{}" + NL)
+                        stop, evidence, nxt = self.at((code, verdict))
+                        self.assertIn(" · break check ✗ · verification " +
+                                      ("✓" if upto == "verify" else "✗"), evidence, state)
+                        self.assertEqual(self.finding(verdict) + (
+                            " Out of order: verification is already there." if upto == "verify"
+                            else ""), nxt, state)
+                        self.assertEqual("finding", stop, state)
+                        self.assertRegex(nxt, STOPS_FOR_THE_HUMAN)
+                        found = self.cp.next_step(self.plan)
+                        self.assertIn(("break check", "no", note), found["evidence"], state)
+        # Owed, the verdict is read with no journal on disk as well.
+        self.reach("release", RISKY_PLAN)
+        self.assertEqual("finding", self.at((1, VERDICT_CHANGED))[0])
+
+    def test_the_plan_path_is_quoted_in_the_command(self):
+        self.assertEqual(breaks_command("docs/my plans/p.md"),
+                         self.cp._breaks_command("docs/my plans/p.md"))
+        self.assertTrue(breaks_command("docs/my plans/p.md").endswith(' "docs/my plans/p.md"'))
+
+    def test_any_other_verdict_on_a_plan_that_does_not_owe_it_stays_not_applicable(self):
+        for verdict in ((1, VERDICT_OPEN), (1, VERDICT_NO_LIST), (0, VERDICT_CLEAN),
+                        RuntimeError("no")):
+            self.reach("release", NEXT_PLAN)
+            self.put("p.breaks.journal", "{}" + NL)
+            _stop, evidence, nxt = self.at(verdict)
+            self.assertIn("release recorded ✓ · break check n/a · verification ✗", evidence)
+            self.assertEqual("Next: 8: implement what the human released, then 8.3: run the "
+                             "verification and save it to p.verify.log.", nxt)
+
+    def test_a_plan_that_owes_nothing_and_left_no_journal_loads_nothing(self):
+        loads = []
+        stand_in = self.cp._load_breaks
+        self.cp._load_breaks = lambda: loads.append(1) or stand_in()
+        for name in (None, "p.breaks.txt"):
+            self.reach("release", NEXT_PLAN)
+            if name:
+                self.put(name, "test: run" + NL)
+            self.at()
+        self.reach("release", RISKY_PLAN, DECLINED)
+        self.at()
+        self.assertEqual([], loads)
+        self.assertEqual([], self.calls)
+
+    def test_a_file_left_broken_is_put_back_first(self):
+        for upto in ("release", "verify"):
+            self.reach(upto, RISKY_PLAN)
+            stop, _evidence, nxt = self.at((1, VERDICT_BROKEN))
+            self.assertTrue(nxt.startswith(
+                f"Next: 8: an interrupted run of the break check left a file broken. Run "
+                f"{breaks_command(self.plan)} --restore, then the break check again."), nxt)
+            self.assertEqual("none", stop)
+
+    def test_at_a_phase_checkpoint_a_file_left_broken_is_only_put_back(self):
+        """The check runs once no phase remains, so at a checkpoint the line
+        says only the restore, owed check or not; once the verification is
+        saved, an owed check is run again after it."""
+        phased = {plan: plan.replace("red pause: pause", "red pause: phased")
+                  for plan in (RISKY_PLAN, NEXT_PLAN)}
+        only = f"Next: 8: an interrupted run of the break check left a file broken. Run " \
+               f"{breaks_command(self.plan)} --restore."
+        for plan in (RISKY_PLAN, NEXT_PLAN):
+            self.reach("release", phased[plan])
+            self.put("p.breaks.journal", "{}" + NL)
+            stop, _evidence, nxt = self.at((1, VERDICT_BROKEN))
+            self.assertEqual(only, nxt, plan is RISKY_PLAN)
+            self.assertEqual("phase", stop)
+        self.reach("verify", phased[RISKY_PLAN])
+        stop, _evidence, nxt = self.at((1, VERDICT_BROKEN))
+        self.assertTrue(nxt.startswith(only[:-1] + ", then the break check again. Out of "
+                                                   "order: "), nxt)
+        self.assertEqual("none", stop)
+        self.reach("verify", phased[NEXT_PLAN])
+        self.put("p.breaks.journal", "{}" + NL)
+        self.assertTrue(self.at((1, VERDICT_BROKEN))[2].startswith(only + " Out of order: "))
+
+    def test_after_the_verification_it_says_the_saved_one_may_not_hold(self):
+        self.reach("verify", RISKY_PLAN)
+        for verdict, note in (((1, VERDICT_NO_LIST), "missing"),
+                              ((1, VERDICT_OPEN), "3 breaks: 2 noticed, 1 open (1 quiet). Not "
+                                                  "every break is answered."),
+                              ((2, "check-breaks: no repository root for p.md."),
+                               "no repository root for p.md."),
+                              (RuntimeError("it would not load"), "check-breaks could not run")):
+            stop, evidence, nxt = self.at(verdict)
+            self.assertIn("break check ✗ · verification ✓", evidence)
+            self.assertEqual(
+                f"Next: 8: the break check this plan owes has not finished ({note}). Run "
+                f"{breaks_command(self.plan)} and do what it prints. {COVERED} If it adds a "
+                f"test, run 8.3 again: the saved verification does not hold it. Out of order: "
+                f"verification is already there.", nxt)
+            self.assertEqual("none", stop)
+
+    def test_a_check_breaks_that_exits_is_read_as_unverified_and_never_exits(self):
+        """The stop hook loads this script and catches what an Exception
+        catches; a Stop hook that exits 2 blocks, which would override the
+        human. So an exit from the sibling ends here, as no verdict."""
+        self.reach("verify", RISKY_PLAN)
+        for verdict in (SystemExit(2), SystemExit("refused")):
+            stop, evidence, nxt = self.at(verdict)
+            self.assertIn("break check ✗ · verification ✓", evidence, verdict)
+            self.assertIn("has not finished (check-breaks could not run).", nxt)
+            self.assertEqual("none", stop)
+
+    def test_every_break_answered_is_evidence_like_any_other(self):
+        self.reach("release", RISKY_PLAN)
+        stop, evidence, nxt = self.at((0, VERDICT_CLEAN))
+        self.assertIn("release recorded ✓ · break check ✓ · verification ✗", evidence)
+        self.assertEqual("Next: 8: implement what the human released, then 8.3: run the "
+                         "verification and save it to p.verify.log.", nxt)
+        self.reach("packet", RISKY_PLAN)
+        self.assertEqual(("done", "Next: done: every step left its evidence, the packet "
+                                  "included."), self.at((0, VERDICT_CLEAN))[::2])
+
+    def test_not_owed_it_is_not_applicable_for_its_reason_and_never_run(self):
+        self.reach("release", RISKY_PLAN, DECLINED)
+        _stop, evidence, nxt = self.at()
+        self.assertIn("release recorded ✓ · break check n/a · verification ✗", evidence)
+        self.assertEqual("Next: 8: implement what the human released, then 8.3: run the "
+                         "verification and save it to p.verify.log.", nxt)
+        found = self.cp.next_step(self.plan)
+        self.assertIn(("break check", "n/a", "the human declined it"), found["evidence"])
+        self.assertEqual([], self.calls)
+
+    def test_a_word_makes_an_ordinary_plan_owe_it(self):
+        self.reach("release", NEXT_PLAN, ASKED)
+        stop, evidence, nxt = self.at((1, VERDICT_NO_LIST))
+        self.assertIn("break check ✗", evidence)
+        self.assertTrue(nxt.startswith("Next: 8: implement what the human released, then the "
+                                       "break check, then 8.3:"), nxt)
+        self.assertEqual("none", stop)
+
+    def test_each_file_of_it_shows_the_item_and_an_empty_record_does_not(self):
+        """A run creates the record before it has a result, so the file alone
+        is no record: a line it can read is."""
+        for name, text, shown in (("p.breaks.txt", "test: run" + NL, True),
+                                  ("p.breaks.journal", "{}" + NL, True),
+                                  ("p.breaks.log", '{"n": 1, "outcome": "quiet"}' + NL, True),
+                                  ("p.breaks.log", "", False),
+                                  ("p.breaks.log", '{"n": 1, "outc' + NL, False)):
+            self.reach("release", NEXT_PLAN)
+            self.put(name, text)
+            self.verdict = (1, VERDICT_OPEN)
+            found = self.cp.next_step(self.plan)
+            item = [e for e in found["evidence"] if e[0] == "break check"]
+            self.assertEqual([("break check", "n/a", "this plan is not marked high-risk")]
+                             if shown else [], item, (name, text))
+        # Only the journal asks for a verdict on a plan that does not owe it.
+        self.assertEqual([[self.plan, "--verify"]], self.calls)
+
+    def test_it_only_ever_asks_for_the_verdict(self):
+        for upto in ("approval", "release", "verify", "packet"):
+            self.reach(upto, RISKY_PLAN)
+            self.at((1, VERDICT_OPEN))
+        self.assertEqual([[self.plan, "--verify"]] * 4, self.calls)
+
+    # ------------------------------------------------------------ the walk
+    def test_stop_and_next_agree_in_every_state(self):
+        """The stop hook sends an agent back to work when `stop` is `none`,
+        and once overrode the human because two outputs disagreed in one
+        state. So no `Next:` that stops for the human comes with `none`, and
+        under `phased`, between the release and a saved verification, the
+        stop is `phase` whatever the break check says, unless it is a finding
+        for the human, which stops as one."""
+        journals = {"journal-broken": (1, VERDICT_BROKEN), "journal-running": (1, VERDICT_RUNNING),
+                    "journal-changed": (1, VERDICT_CHANGED),
+                    "journal-unusable": (2, VERDICT_UNUSABLE)}
+        findings = {"changed since", "unusable", "not owed, changed since",
+                    "declined, unusable"}
+        variants = (("no item", NEXT_PLAN, (), None),
+                    ("n/a, a list left", NEXT_PLAN, (), "list"),
+                    ("n/a, declined", RISKY_PLAN, (DECLINED,), None),
+                    ("not owed, broken", NEXT_PLAN, (), "journal-broken"),
+                    ("declined, running", RISKY_PLAN, (DECLINED,), "journal-running"),
+                    ("not owed, changed since", NEXT_PLAN, (), "journal-changed"),
+                    ("declined, unusable", RISKY_PLAN, (DECLINED,), "journal-unusable"),
+                    ("asked", NEXT_PLAN, (ASKED,), None),
+                    ("missing", RISKY_PLAN, (), (1, VERDICT_NO_LIST)),
+                    ("open", RISKY_PLAN, (), (1, VERDICT_OPEN)),
+                    ("running", RISKY_PLAN, (), (1, VERDICT_RUNNING)),
+                    ("broken", RISKY_PLAN, (), (1, VERDICT_BROKEN)),
+                    ("changed since", RISKY_PLAN, (), (1, VERDICT_CHANGED)),
+                    ("unusable", RISKY_PLAN, (), (2, VERDICT_UNUSABLE)),
+                    ("answered", RISKY_PLAN, (), (0, VERDICT_CLEAN)))
+        # Before the release, after it, after the verification, and with the
+        # packet saved. A plan that skips the pause has no records before it.
+        points = {"pause": ("intended", "release", "verify", "packet"),
+                  "skip": ("red", "verify", "packet"),
+                  "phased": ("intended", "release", "verify", "packet")}
+        seen = set()
+        for pause, uptos in points.items():
+            for upto in uptos:
+                for label, plan, words, verdict in variants:
+                    plan = plan.replace("red pause: pause", "red pause: " + pause)
+                    self.reach(upto, plan, *words)
+                    if verdict == "list":
+                        self.put("p.breaks.txt", "test: run" + NL)
+                        verdict = None
+                    elif verdict in journals:
+                        self.put("p.breaks.journal", "{}" + NL)
+                        verdict = journals[verdict]
+                    if label == "asked":
+                        verdict = (1, VERDICT_NO_LIST)
+                    stop, evidence, nxt = self.at(verdict)
+                    state = (pause, upto, label, stop)
+                    seen.add((stop, label, pause))
+                    if STOPS_FOR_THE_HUMAN.search(nxt):
+                        self.assertNotEqual("none", stop, (state, nxt))
+                    if pause == "phased" and upto == "release":
+                        self.assertEqual("finding" if label in findings else "phase", stop,
+                                         (state, nxt))
+                    first = next((cell for cell in evidence[len("Evidence: "):].split(" · ")
+                                  if "✗" in cell), "")
+                    if first == "break check ✗" and label in findings:
+                        self.assertEqual("finding", stop, (state, nxt))
+                    elif first == "break check ✗" and not (pause == "phased"
+                                                           and upto == "release"):
+                        self.assertEqual("none", stop, (state, nxt))
+                    self.assertEqual(label != "no item", "break check" in evidence, state)
+        seen = {(stop, label) for stop, label, _pause in seen} | seen
+        self.assertIn(("phase", "missing"), seen)
+        self.assertIn(("none", "running"), seen)
+        self.assertIn(("pause", "broken"), seen)
+        self.assertIn(("done", "answered"), seen)
+        self.assertIn(("none", "not owed, broken"), seen)
+        self.assertIn(("phase", "declined, running"), seen)
+        for label in findings:
+            for pause in points:
+                self.assertIn(("finding", label, pause), seen)
+
+
+class BreakCheckEndToEndTests(unittest.TestCase):
+    """The same, with `--next` run as a command and the real check-breaks
+    reading the files, in a git work tree: no list yet, a file left broken,
+    and every break answered by a real run."""
+
+    STEPS = NextStepTests.STEPS
+    run_plan = NextStepTests.run_plan
+    put = NextStepTests.put
+    approve = NextStepTests.approve
+    reach = NextStepTests.reach
+    next = NextStepTests.next
+    stop = NextStepTests.stop
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        git_init(self, self.dir)
+
+    def test_a_high_risk_plan_with_no_list_is_sent_to_write_one(self):
+        self.reach("release", RISKY_PLAN)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir() if p.is_file()}
+        r, evidence, nxt = self.next()
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn("release recorded ✓ · break check ✗ · verification ✗", evidence)
+        self.assertEqual(
+            "Next: 8: implement what the human released, then the break check, then 8.3: run the "
+            "verification and save it to p.verify.log. The break check: once the tests are green, "
+            f"run {breaks_command()} and do what it prints. {COVERED} A run can take ten minutes: "
+            "give the call that long, or run it in the background.", nxt)
+        self.assertEqual("none", self.stop())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.dir.iterdir()
+                                  if p.is_file()})
+
+    def test_outside_a_work_tree_the_refusal_is_a_note(self):
+        """check-breaks breaks no file outside a work tree and says so; --next
+        reads that as an unfinished check and runs to its two lines."""
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        try:
+            inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
+                                    capture_output=True, cwd=str(self.dir), timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            inside = None
+        if inside is not None and inside.returncode == 0:
+            self.skipTest("the temporary folder lies inside a git work tree")
+        self.reach("verify", RISKY_PLAN)
+        r, evidence, nxt = self.next()
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertIn("break check ✗ · verification ✓", evidence)
+        # What check-breaks says there is its own; that it is no verdict is not.
+        self.assertTrue(nxt.startswith("Next: 8: the break check this plan owes has not "
+                                       "finished ("), nxt)
+        self.assertNotIn("(missing)", nxt)
+        self.assertEqual("none", self.stop())
+
+    def breaks(self, *args):
+        """The real check-breaks, run on the plan as the agent would."""
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        return subprocess.run([sys.executable, str(Path(SCRIPT).parent / "check-breaks.py"),
+                               "p.md", *args], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=180, env=env, cwd=str(self.dir))
+
+    def held(self):
+        return (self.dir / "src" / "rule.txt").read_bytes()
+
+    def test_a_file_left_broken_is_named_and_left_alone(self):
+        self.reach("verify", RISKY_PLAN)
+        journal = leave_journal(self.dir, RULE_BROKEN)
+        _r, evidence, nxt = self.next()
+        self.assertIn("break check ✗ · verification ✓", evidence)
+        self.assertTrue(nxt.startswith(
+            f"Next: 8: an interrupted run of the break check left a file broken. Run "
+            f"{breaks_command()} --restore, then the break check again."), nxt)
+        self.assertEqual("none", self.stop())
+        self.assertEqual(journal, (self.dir / "p.breaks.journal").read_bytes())
+        self.assertEqual(RULE_BROKEN, self.held())
+
+    def test_a_file_left_broken_on_a_plan_that_does_not_owe_it_is_flagged(self):
+        self.reach("packet", NEXT_PLAN)
+        leave_journal(self.dir, RULE_BROKEN)
+        r, evidence, nxt = self.next()
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn("release recorded ✓ · break check ✗ · verification ✓", evidence)
+        self.assertTrue(nxt.startswith(
+            f"Next: 8: an interrupted run of the break check left a file broken. Run "
+            f"{breaks_command()} --restore. Out of order: "), nxt)
+        self.assertEqual("none", self.stop())
+        # What the line names is what clears it.
+        restored = self.breaks("--restore")
+        self.assertEqual(0, restored.returncode, restored.stdout + restored.stderr)
+        self.assertEqual(RULE_ORIGINAL, self.held())
+        self.assertEqual("done", self.stop())
+
+    def changed_since(self, upto, plan):
+        """A file that someone changed while break 1 was in it: what `--next`
+        prints, with neither script having written anything."""
+        self.reach(upto, plan)
+        journal = leave_journal(self.dir, RULE_CHANGED)
+        _r, evidence, nxt = self.next()
+        self.assertIn("break check ✗ · verification ✓", evidence)
+        self.assertTrue(nxt.startswith(
+            f"Next: 8: a finding for the human: a file the break check left broken was changed "
+            f"since. Stop and say so. {breaks_command()} --restore --force writes the "
+            f"original back over that change; to keep the change, undo the break by "
+            f"hand and delete the journal. Which of the two is the human's to say. What "
+            f"check-breaks says: a file left broken was changed since: `src/rule.txt`, left "
+            f"broken by break 1, "), nxt)
+        self.assertEqual(1, nxt.count("so nothing has put it back"), nxt)
+        self.assertNotIn("--restore, then", nxt)
+        self.assertRegex(nxt, STOPS_FOR_THE_HUMAN)
+        self.assertEqual("finding", self.stop())
+        self.assertEqual(journal, (self.dir / "p.breaks.journal").read_bytes())
+        self.assertEqual(RULE_CHANGED, self.held())
+        return journal
+
+    def test_a_file_changed_while_it_was_broken_stops_for_the_human(self):
+        """It read as a plain interruption: `--next` named `--restore`, the
+        restore refused and named `--force`, and `--next` named `--restore`
+        again, with a stop hook sending the agent back to work."""
+        journal = self.changed_since("verify", RISKY_PLAN)
+        built = self.run_plan("p.md", "--as-built").stdout
+        self.assertIn("check-plan: the break check this plan owes is not finished (a file left "
+                      "broken was changed since: `src/rule.txt`, left broken by break 1, ", built)
+        self.assertIn("The human has to settle it: say so before the hand-over.", built)
+        # The plain restore refuses, says what forcing it discards, and writes nothing.
+        refused = self.breaks("--restore")
+        self.assertEqual(2, refused.returncode, refused.stdout + refused.stderr)
+        self.assertIn("discards whatever was written to the file", refused.stdout)
+        self.assertIn("Ask the human before running it.", refused.stdout)
+        self.assertEqual(journal, (self.dir / "p.breaks.journal").read_bytes())
+        self.assertEqual(RULE_CHANGED, self.held())
+        self.assertEqual("finding", self.stop())
+
+    def test_a_file_changed_while_it_was_broken_stops_on_a_plan_that_owes_nothing(self):
+        self.changed_since("packet", NEXT_PLAN)
+        built = self.run_plan("p.md", "--as-built").stdout
+        self.assertIn("check-plan: the break check left work behind (a file left broken was "
+                      "changed since: `src/rule.txt`, left broken by break 1, ", built)
+        self.assertIn("The human has to settle it: say so before the hand-over.", built)
+        # The human's decision, once taken, is what ends it.
+        forced = self.breaks("--restore", "--force")
+        self.assertEqual(0, forced.returncode, forced.stdout + forced.stderr)
+        self.assertEqual(RULE_ORIGINAL, self.held())
+        self.assertEqual("done", self.stop())
+
+    def unusable(self, upto, plan):
+        """A journal no run wrote: `--next` stops for the human and nothing
+        is written, on a plan that owes the check or not."""
+        self.reach(upto, plan)
+        self.put("p.breaks.journal", '{"n": 1}' + NL)
+        _r, evidence, nxt = self.next()
+        self.assertIn("break check ✗ · verification ✓", evidence)
+        self.assertTrue(nxt.startswith(
+            "Next: 8: a finding for the human: the break check cannot use its journal. Stop "
+            "and say so. What check-breaks says: a journal cannot be used: "), nxt)
+        self.assertEqual(1, nxt.count("nothing was written"), nxt)
+        self.assertNotIn("--restore", nxt)
+        self.assertRegex(nxt, STOPS_FOR_THE_HUMAN)
+        self.assertEqual("finding", self.stop())
+        refused = self.breaks("--restore")
+        self.assertEqual(2, refused.returncode, refused.stdout + refused.stderr)
+        self.assertEqual('{"n": 1}' + NL, (self.dir / "p.breaks.journal").read_text(
+            encoding="utf-8"))
+
+    def test_a_deep_plan_and_file_get_the_whole_verdict(self):
+        """A plan at a dated path and a file several folders deep: `--next`
+        and `--as-built` quote the verdict whole, the journal's path
+        included. What they quote is what the stand-ins the other tests use
+        say, in the real script's words."""
+        stem = DEEP_JOURNAL[:-len(".breaks.journal")]
+        plan, rel = stem + ".md", "src/api/notes/validation/rules/note_length_rule.cs"
+        self.reach("verify", RISKY_PLAN)
+        for path in list(self.dir.glob("p.*")):
+            target = self.dir / (stem + path.name[1:])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(target)
+        journal = leave_journal(self.dir, RULE_CHANGED, stem, rel)
+        changed = VERDICT_CHANGED.replace("break 4", "break 1")[len("check-breaks: "):]
+        self.assertGreater(len(changed), 170)
+        r = self.run_plan(plan, "--next")
+        nxt = [l for l in r.stdout.split(NL) if l.startswith("Next: ")]
+        self.assertEqual(1, len(nxt), r.stdout + r.stderr)
+        self.assertEqual(
+            f"Next: 8: a finding for the human: a file the break check left broken was changed "
+            f"since. Stop and say so. {breaks_command(plan)} --restore --force writes the "
+            f"original back over that change; to keep the change, undo the break by hand and "
+            f"delete the journal. Which of the two is the human's to say. What check-breaks "
+            f"says: {changed} Out of order: verification is already there.", nxt[0])
+        self.assertNotIn("…", r.stdout)
+        built = self.run_plan(plan, "--as-built").stdout
+        self.assertIn(f"check-plan: the break check this plan owes is not finished "
+                      f"({changed[:-1]}). The human has to settle it: say so before the "
+                      f"hand-over.", built)
+        self.assertNotIn("…", built)
+        # A journal that does not hold the bytes its hash names: the other.
+        data = json.loads(journal.decode("utf-8"))
+        data["original_sha256"] = "0" * 64
+        (self.dir / DEEP_JOURNAL).write_text(json.dumps(data), encoding="utf-8")
+        unusable = VERDICT_UNUSABLE[len("check-breaks: "):]
+        self.assertGreater(len(unusable), 170)
+        r = self.run_plan(plan, "--next")
+        self.assertIn(f"Stop and say so. What check-breaks says: {unusable}", r.stdout)
+        self.assertNotIn("…", r.stdout)
+
+    def test_a_journal_that_cannot_be_used_stops_for_the_human(self):
+        self.unusable("verify", RISKY_PLAN)
+
+    def test_a_journal_that_cannot_be_used_stops_on_a_plan_that_owes_nothing(self):
+        self.unusable("packet", NEXT_PLAN)
+
+    def test_a_real_run_that_answers_every_break_is_evidence(self):
+        self.reach("release", RISKY_PLAN)
+        (self.dir / "src").mkdir()
+        self.put("src/rule.txt", "limit = 500" + NL)
+        self.put("check_rule.py", NL.join([
+            "import sys",
+            "kept = 'limit = 500' in open('src/rule.txt', encoding='utf-8').read()",
+            "print(('  Passed ' if kept else '  Failed ') + "
+            "'Shop.Tests.a_tests.rejects_note_over_500 [3 ms]')",
+            "sys.exit(0 if kept else 1)", ""]))
+        fence = "`" * 3
+        self.put("p.breaks.txt", NL.join([
+            "shell: " + ("cmd" if os.name == "nt" else "sh"),
+            f'test: "{sys.executable}" check_rule.py', "",
+            "## 1. a note of 500 characters is the limit",
+            "file: src/rule.txt", "as written:", fence, "limit = 500", fence,
+            "broken:", fence, "limit = 501", fence, ""]))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        ran = subprocess.run([sys.executable, str(Path(SCRIPT).parent / "check-breaks.py"),
+                              "p.md"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=180, env=env, cwd=str(self.dir))
+        self.assertEqual(0, ran.returncode, ran.stdout + ran.stderr)
+        r, evidence, nxt = self.next()
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn("release recorded ✓ · break check ✓ · verification ✗", evidence)
+        self.assertEqual("Next: 8: implement what the human released, then 8.3: run the "
+                         "verification and save it to p.verify.log.", nxt)
+        self.assertEqual("limit = 500" + NL, (self.dir / "src" / "rule.txt").read_text(
+            encoding="utf-8"))
+
+
+class BreakCheckAsBuiltTests(unittest.TestCase):
+    """`--as-built` asks for the check's results where the human reads what
+    was built, since the tests it adds were written without asking them, and
+    says when the check a plan owes is not finished. Its exit code does not
+    change."""
+
+    put = AsBuiltTests.put
+    ask = AsBuiltTests.ask
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        git_init(self, self.dir)
+
+    def block(self, plan, log=None):
+        self.put("p.md", plan)
+        if log is not None:
+            self.put("p.approval.log", log)
+        r = self.ask("p.md", "--as-built")
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        return r.stdout.split(NL)
+
+    def test_an_ordinary_plan_is_not_asked_about_it(self):
+        lines = self.block(LANE_PLAN)
+        self.assertNotIn("break check", NL.join(lines).lower())
+        self.assertEqual("check-plan: as built. Nothing is written for this change yet.", lines[0])
+
+    def test_a_plan_that_owes_it_asks_for_the_results_and_says_it_is_not_finished(self):
+        lines = self.block(RISKY_LANE)
+        self.assertEqual(["check-plan: the break check this plan owes is not finished (no list "
+                          f"of breaks yet). Run {breaks_command()} and do what it prints, before "
+                          "the hand-over.", "",
+                          "check-plan: as built. Nothing is written for this change yet."],
+                         lines[:3])
+        at = lines.index("What belongs in the block:")
+        self.assertTrue(lines[at + 1].startswith("- One bullet per area"), lines[at + 1])
+        self.assertEqual(BREAK_BULLET, lines[at + 2])
+        self.assertEqual(1, lines.count(BREAK_BULLET))
+
+    def test_the_word_decides_as_it_does_at_the_gate(self):
+        lines = self.block(RISKY_LANE, DECLINED + NL)
+        self.assertNotIn("break check", NL.join(lines).lower())
+        lines = self.block(LANE_PLAN, ASKED + NL)
+        self.assertIn(BREAK_BULLET, lines)
+        self.assertTrue(lines[0].startswith("check-plan: the break check this plan owes is not "
+                                            "finished ("), lines[0])
+
+    def test_a_file_left_broken_is_the_reason_given(self):
+        leave_journal(self.dir, RULE_BROKEN)
+        lines = self.block(RISKY_LANE)
+        self.assertEqual("check-plan: the break check this plan owes is not finished (a file is "
+                         "still broken: an interrupted run left p.breaks.journal. Run "
+                         f"`--restore`, then this again). Run {breaks_command()} --restore, then "
+                         f"{breaks_command()}, before the hand-over.", lines[0])
+
+    def test_a_file_left_broken_on_a_plan_that_does_not_owe_it_is_work_left_behind(self):
+        leave_journal(self.dir, RULE_BROKEN)
+        for log in (None, DECLINED + NL):
+            lines = self.block(LANE_PLAN if log is None else RISKY_LANE, log)
+            self.assertEqual(["check-plan: the break check left work behind (a file is still "
+                              "broken: an interrupted run left p.breaks.journal. Run "
+                              f"`--restore`, then this again). Run {breaks_command()} --restore "
+                              "before the hand-over.", "",
+                              "check-plan: as built. Nothing is written for this change yet."],
+                             lines[:3])
+            self.assertNotIn(BREAK_BULLET, lines)
+
+    # ------------------------------------------------------------ in process
+    def built(self, plan, verdict, log=None, verified=False, recorded=False, journal=False):
+        """`as_built_lines` with check-breaks standing in for `verdict`."""
+        cp = load_checker("check_plan_break_as_built_then")
+        real = cp._load_breaks()
+        code, said = verdict
+        cp._load_breaks = lambda: types.SimpleNamespace(
+            main=lambda argv: print(said) or code, read_record=real.read_record)
+        for name in ("p.verify.log", "p.breaks.log", "p.breaks.journal", "p.approval.log"):
+            (self.dir / name).unlink(missing_ok=True)
+        self.put("p.md", plan)
+        if log is not None:
+            self.put("p.approval.log", log)
+        if verified:
+            self.put("p.verify.log", "build: ok" + NL + NEW_GREEN)
+        if recorded:
+            self.put("p.breaks.log", '{"n": 1, "outcome": "noticed"}' + NL)
+        if journal:
+            self.put("p.breaks.journal", "{}" + NL)
+        plan_file = str(self.dir / "p.md")
+        return cp.as_built_lines(plan_file, cp.strip_fences(plan), ""), plan_file
+
+    def test_each_line_says_what_to_do_before_the_hand_over(self):
+        owes, left = ("check-plan: the break check this plan owes is not finished",
+                      "check-plan: the break check left work behind")
+        for plan, log, journal, verdict, lead, what, then in (
+                (RISKY_LANE, None, False, (1, VERDICT_NO_LIST), owes, "no list of breaks yet",
+                 "Run {c} and do what it prints, before the hand-over."),
+                (RISKY_LANE, None, False, (1, VERDICT_OPEN), owes,
+                 "3 breaks: 2 noticed, 1 open (1 quiet). Not every break is answered",
+                 "Run {c} and do what it prints, before the hand-over."),
+                (RISKY_LANE, None, False, (2, "check-breaks: no repository root for p.md."), owes,
+                 "no repository root for p.md",
+                 "Run {c} and do what it prints, before the hand-over."),
+                (RISKY_LANE, None, False, (1, VERDICT_RUNNING), owes,
+                 VERDICT_RUNNING[len("check-breaks: "):-1], "Let it end before the hand-over."),
+                (LANE_PLAN, None, True, (1, VERDICT_RUNNING), left,
+                 VERDICT_RUNNING[len("check-breaks: "):-1], "Let it end before the hand-over."),
+                (RISKY_LANE, None, True, (1, VERDICT_BROKEN), owes,
+                 VERDICT_BROKEN[len("check-breaks: "):-1],
+                 "Run {c} --restore, then {c}, before the hand-over."),
+                (RISKY_LANE, DECLINED + NL, True, (1, VERDICT_BROKEN), left,
+                 VERDICT_BROKEN[len("check-breaks: "):-1], "Run {c} --restore before the hand-over."),
+                (RISKY_LANE, None, True, (1, VERDICT_CHANGED), owes,
+                 VERDICT_CHANGED[len("check-breaks: "):-1],
+                 "The human has to settle it: say so before the hand-over."),
+                (LANE_PLAN, None, True, (1, VERDICT_CHANGED), left,
+                 VERDICT_CHANGED[len("check-breaks: "):-1],
+                 "The human has to settle it: say so before the hand-over."),
+                (RISKY_LANE, None, True, (2, VERDICT_UNUSABLE), owes,
+                 VERDICT_UNUSABLE[len("check-breaks: "):-1],
+                 "The human has to settle it: say so before the hand-over."),
+                (LANE_PLAN, None, True, (2, VERDICT_UNUSABLE), left,
+                 VERDICT_UNUSABLE[len("check-breaks: "):-1],
+                 "The human has to settle it: say so before the hand-over.")):
+            lines, plan_file = self.built(plan, verdict, log, journal=journal)
+            then = then.replace("{c}", breaks_command(plan_file))
+            self.assertEqual([f"{lead} ({what}). {then}", ""], lines[:2], (verdict, journal))
+
+    def test_at_a_phase_checkpoint_it_asks_for_nothing_the_check_has_not_done(self):
+        """Under `phased` with no verification saved, the check has not run,
+        by design: neither its absence nor its results is asked about. Once
+        results are recorded the bullet asks for them; a journal is always
+        named."""
+        phased = RISKY_LANE.replace("red pause: skip", "red pause: phased")
+        self.assertNotEqual(RISKY_LANE, phased)
+        for verdict in ((1, VERDICT_NO_LIST), (1, VERDICT_OPEN)):
+            lines, _plan = self.built(phased, verdict)
+            self.assertNotIn("check-plan: the break check", NL.join(lines), verdict)
+            self.assertNotIn(BREAK_BULLET, lines, verdict)
+        lines, _plan = self.built(phased, (1, VERDICT_OPEN), recorded=True)
+        self.assertIn(BREAK_BULLET, lines)
+        self.assertNotIn("check-plan: the break check", NL.join(lines))
+        lines, _plan = self.built(phased, (1, VERDICT_NO_LIST), verified=True)
+        self.assertTrue(lines[0].startswith("check-plan: the break check this plan owes is not "
+                                            "finished (no list of breaks yet)."), lines[0])
+        self.assertIn(BREAK_BULLET, lines)
+        # The human reads the code at the checkpoint, so what a run left is
+        # dealt with before the agent stops there, not at the hand-over.
+        settle = "The human has to settle it: say so "
+        for verdict, then, after in (
+                ((1, VERDICT_BROKEN), "Run {c} --restore before you stop.",
+                 "Run {c} --restore before the hand-over."),
+                ((1, VERDICT_RUNNING), "Let it end before you stop.",
+                 "Let it end before the hand-over."),
+                ((1, VERDICT_CHANGED), settle + "when you stop.", settle + "before the hand-over."),
+                ((2, VERDICT_UNUSABLE), settle + "when you stop.",
+                 settle + "before the hand-over.")):
+            for plan, log, lead in ((phased, None, "this plan owes is not finished ("),
+                                    (phased, DECLINED + NL, "left work behind (")):
+                lines, plan_file = self.built(plan, verdict, log, journal=True)
+                self.assertTrue(lines[0].startswith("check-plan: the break check " + lead),
+                                (verdict, log, lines[0]))
+                self.assertTrue(lines[0].endswith(
+                    "). " + then.replace("{c}", breaks_command(plan_file))), (verdict, log, lines[0]))
+                self.assertNotIn(BREAK_BULLET, lines, (verdict, log))
+            # Past the last checkpoint, verification saved, it is the hand-over again.
+            lines, plan_file = self.built(phased, verdict, DECLINED + NL, journal=True,
+                                          verified=True)
+            self.assertTrue(lines[0].endswith(
+                "). " + after.replace("{c}", breaks_command(plan_file))), (verdict, lines[0]))
+
+    def test_at_a_phase_checkpoint_a_file_left_broken_is_only_put_back(self):
+        phased = RISKY_LANE.replace("red pause: skip", "red pause: phased")
+        for log, lead in ((None, "this plan owes is not finished"),
+                          (DECLINED + NL, "left work behind")):
+            lines, plan = self.built(phased, (1, VERDICT_BROKEN), log, journal=True)
+            self.assertEqual(f"check-plan: the break check {lead} ("
+                             f"{VERDICT_BROKEN[len('check-breaks: '):-1]}). Run "
+                             f"{breaks_command(plan)} --restore before you stop.", lines[0],
+                             log)
+        lines, plan = self.built(phased, (1, VERDICT_BROKEN), journal=True, verified=True)
+        self.assertTrue(lines[0].endswith(f"Run {breaks_command(plan)} --restore, then "
+                                          f"{breaks_command(plan)}, before the hand-over."),
+                        lines[0])
+
+    def test_at_a_phase_checkpoint_a_run_in_progress_is_named(self):
+        """A run in progress breaks files in the tree while the human reads
+        the code at the checkpoint, so on a plan that owes the check it is
+        named there whether or not a journal exists at that instant."""
+        phased = RISKY_LANE.replace("red pause: skip", "red pause: phased")
+        lines, _plan = self.built(phased, (1, VERDICT_RUNNING))
+        self.assertFalse((self.dir / "p.breaks.journal").exists())
+        self.assertEqual("check-plan: the break check this plan owes is not finished ("
+                         + VERDICT_RUNNING[len("check-breaks: "):-1]
+                         + "). Let it end before you stop.", lines[0])
+        self.assertNotIn(BREAK_BULLET, lines)
+
+    def test_a_record_asks_for_the_results_even_when_nothing_is_owed(self):
+        for text, asked in (('{"n": 1, "outcome": "noticed"}' + NL, True),
+                            ("", False),
+                            ('{"n": 1, "outc' + NL, False)):
+            self.put("p.breaks.log", text)
+            lines = self.block(LANE_PLAN)
+            self.assertEqual(asked, BREAK_BULLET in lines, text)
+            self.assertFalse(lines[0].startswith("check-plan: the break check"), lines[0])
+
+    def test_a_finished_check_asks_for_the_results_and_warns_of_nothing(self):
+        cp = load_checker("check_plan_break_as_built")
+        cp._load_breaks = lambda: types.SimpleNamespace(
+            main=lambda argv: print(VERDICT_CLEAN) or 0, read_record=lambda path: ([], 0))
+        plan = str(self.dir / "p.md")
+        self.put("p.md", RISKY_LANE)
+        lines = cp.as_built_lines(plan, cp.strip_fences(RISKY_LANE), "")
+        self.assertIn(BREAK_BULLET, lines)
+        self.assertEqual("check-plan: as built. Nothing is written for this change yet.", lines[0])
+
+
+def approval_line(rev, token):
+    return f'Approved by: "approve" (typed at the gate); plan: p.md@{rev}; gate-token: {token}'
+
+
+class BreakCheckApprovalEraTests(unittest.TestCase):
+    """A plan first approved before 0.65.0 was approved at a gate that never
+    named the break check, and does not owe it on its risk mark alone. The
+    gate token says which kind of block an approval was given against:
+    `--gate` prints the era-2 token, and a record carrying the era-1 token of
+    the same revision still verifies. A word in the log decides as it always
+    does."""
+
+    START, END = GatePresentationTests.START, GatePresentationTests.END
+    STEPS = NextStepTests.STEPS
+    run_plan = AmendmentGateTests.run_plan
+    gate = AmendmentGateTests.gate
+    block = AmendmentGateTests.block
+    record = AmendmentGateTests.record
+    approved = AmendmentGateTests.approved
+    lines = BreakCheckGateTests.lines
+    last_line = staticmethod(BreakCheckGateTests.last_line)
+
+    def setUp(self):
+        AmendmentGateTests.setUp(self)
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        self.cp = load_checker("check_plan_break_era")
+
+    def rev(self, plan):
+        return self.cp.plan_revision(self.cp.strip_fences(plan))
+
+    def era_of(self, *records):
+        self.log.write_text("".join(r + NL for r in records), encoding="utf-8")
+        return self.cp.approval_era(str(self.plan))
+
+    # ------------------------------------------------------------ the token
+    def test_the_two_derivations_and_the_one_the_gate_prints(self):
+        rev = self.rev(FULL_PLAN)
+        self.assertEqual(hashlib.sha256(("ctdd-gate:" + rev).encode("utf-8")).hexdigest()[:8],
+                         self.cp.gate_token(rev, 1))
+        self.assertEqual(hashlib.sha256(("ctdd-gate:2:" + rev).encode("utf-8")).hexdigest()[:8],
+                         self.cp.gate_token(rev, 2))
+        self.assertEqual(self.cp.gate_token(rev, 2), self.cp.gate_token(rev))
+        self.assertEqual(self.cp.gate_token(rev, 2), gate_token_of(FULL_PLAN))
+
+    def test_a_record_verifies_with_either_token_and_the_refusals_quote_the_newer(self):
+        rev = self.rev(FULL_PLAN)
+        new, old = self.cp.gate_token(rev, 2), self.cp.gate_token(rev, 1)
+        self.plan.write_text(FULL_PLAN, encoding="utf-8")
+        for token, code in ((new, 0), (old, 0), (self.cp.gate_token(self.rev(HOLDOUT_PLAN), 1), 1),
+                            (self.cp.gate_token(self.rev(HOLDOUT_PLAN), 2), 1)):
+            self.log.write_text(approval_line(rev, token) + NL, encoding="utf-8")
+            r = self.run_plan("--approval", "p.approval.log")
+            self.assertEqual(code, r.returncode, token + NL + r.stdout)
+            if code:
+                self.assertIn(f"GATE TOKEN MISMATCH — the record carries {token}, this plan's "
+                              f"presentation prints {new}.", r.stdout)
+        self.log.write_text(f'Approved by: "approve" (typed at the gate); plan: p.md@{rev}' + NL,
+                            encoding="utf-8")
+        r = self.run_plan("--approval", "p.approval.log")
+        self.assertEqual(1, r.returncode, r.stdout)
+        self.assertIn(f"record `gate-token: {new}` alongside the revision.", r.stdout)
+
+    # ------------------------------------------------------------ the era
+    def test_the_first_record_with_a_token_it_would_accept_decides(self):
+        """The plan was first approved with the check named or without it; a
+        later approval does not change that. A record `--approval` refused,
+        with no token or another revision's, is passed over for the one the
+        agent wrote again."""
+        rev, later = self.rev(RISKY_PLAN), self.rev(NEXT_PLAN)
+        new, old = self.cp.gate_token(rev, 2), self.cp.gate_token(rev, 1)
+        bare = f'Approved by: "go"; plan: p.md@{rev}'
+        foreign = approval_line(rev, self.cp.gate_token(later, 2))
+        after = approval_line(later, self.cp.gate_token(later, 2))
+        self.assertIsNone(self.cp.approval_era(str(self.plan)))
+        self.assertIsNone(self.era_of(RELEASE, ASKED))
+        for want, records in (
+                (2, (approval_line(rev, new),)),
+                (1, (approval_line(rev, old),)),
+                # `n/a` says nothing of which block was shown: passed over.
+                (None, (approval_line(rev, "n/a (predates gate tokens)"),)),
+                # No record `--approval` would accept is no approval, as it
+                # reads them: written before tokens existed, or botched and not
+                # yet written again.
+                (None, (bare,)), (None, (bare, bare)), (None, (foreign,)),
+                (1, (approval_line(rev, old), after)),
+                (2, (after, approval_line(rev, old))),
+                (2, (approval_line(rev, "n/a (predates gate tokens)"), approval_line(rev, new))),
+                (1, (approval_line(rev, old), approval_line(rev, "n/a (predates gate tokens)"))),
+                (1, (approval_line(rev, "n/a (predates gate tokens)"), approval_line(rev, old))),
+                (2, (bare, approval_line(rev, new))),
+                (2, (foreign, approval_line(rev, new))),
+                (1, (foreign, approval_line(rev, old))),
+                (2, (bare, foreign, approval_line(rev, new), approval_line(rev, old)))):
+            self.assertEqual(want, self.era_of(*records), records)
+
+    def test_any_record_with_the_newer_token_of_its_revision_has_seen_the_gate(self):
+        rev, later = self.rev(RISKY_PLAN), self.rev(NEXT_PLAN)
+        new, old = self.cp.gate_token(rev, 2), self.cp.gate_token(rev, 1)
+        bare = f'Approved by: "go"; plan: p.md@{rev}'
+        foreign = approval_line(rev, self.cp.gate_token(later, 2))
+        after = approval_line(later, self.cp.gate_token(later, 2))
+        self.assertFalse(self.cp.gate_seen(str(self.plan)))
+        self.assertFalse(self.cp.gate_seen("-"))
+        for want, records in (
+                (True, (approval_line(rev, new),)),
+                (False, (approval_line(rev, old),)),
+                (False, (approval_line(rev, "n/a (predates gate tokens)"),)),
+                (False, (bare,)), (False, (foreign,)), (False, (RELEASE, ASKED)),
+                (True, (approval_line(rev, old), after)),
+                (True, (after, approval_line(rev, old))),
+                (True, (bare, approval_line(rev, new))),
+                (False, (bare, foreign, approval_line(rev, old)))):
+            self.era_of(*records)
+            self.assertEqual(want, self.cp.gate_seen(str(self.plan)), records)
+
+    def test_a_plan_first_approved_at_an_older_gate_does_not_owe_it(self):
+        rev = self.rev(RISKY_PLAN)
+        new, old = self.cp.gate_token(rev, 2), self.cp.gate_token(rev, 1)
+        self.plan.write_text(RISKY_PLAN, encoding="utf-8")
+        text = self.cp.strip_fences(RISKY_PLAN)
+
+        def check(*records):
+            self.era_of(*records)
+            return self.cp.break_check(str(self.plan), text)
+        why = "this plan was first approved before the gate named the break check"
+        for records in ((approval_line(rev, old),),
+                        # A later approval at this version's gate covers no new test.
+                        (approval_line(rev, old), approval_line(rev, new))):
+            self.assertEqual({"owed": False, "why": why, "word": None}, check(*records), records)
+        # A record `--approval` refuses is no approval, and `n/a` says nothing
+        # of which block was shown: the plan owes the check on its mark, as the
+        # block those records were written for said.
+        for records in ((f'Approved by: "go"; plan: p.md@{rev}',),
+                        (approval_line(rev, "n/a (predates gate tokens)"),)):
+            self.assertEqual({"owed": True, "why": "this plan is marked high-risk", "word": None},
+                             check(*records), records)
+        # A botched first record is passed over: its correction decides.
+        for first in (f'Approved by: "go"; plan: p.md@{rev}',
+                      approval_line(rev, self.cp.gate_token(self.rev(NEXT_PLAN), 2))):
+            self.assertEqual({"owed": True, "why": "this plan is marked high-risk", "word": None},
+                             check(first, approval_line(rev, new)), first)
+        self.assertEqual({"owed": True, "why": "the human asked for it", "word": "asked"},
+                         check(approval_line(rev, old), ASKED))
+        self.assertFalse(check(approval_line(rev, old), DECLINED)["owed"])
+        normal = self.cp.strip_fences(NEXT_PLAN)
+        self.era_of(approval_line(self.rev(NEXT_PLAN), self.cp.gate_token(self.rev(NEXT_PLAN), 1)))
+        self.assertEqual({"owed": False, "word": None, "why": "this plan is not marked high-risk"},
+                         self.cp.break_check(str(self.plan), normal))
+
+    # ------------------------------------------------------------ the gate
+    def older(self):
+        """A risky plan approved at a gate before this version, and the delta
+        of an amendment to it."""
+        rev = self.rev(RISKY_FULL)
+        self.gate(RISKY_FULL)
+        self.log.write_text(approval_line(rev, self.cp.gate_token(rev, 1)) + NL, encoding="utf-8")
+        return rev, self.gate(with_amendment(RISKY_FULL, ENTRY))
+
+    def test_a_plan_first_approved_at_an_older_gate_reads_not_planned_at_every_gate(self):
+        """The paragraph says the check is not planned and why, in full until
+        a gate of this version has been approved, and the offer is the one
+        that brings it in. Approving that gate brings nothing in; once it is
+        approved, a delta says nothing about the check."""
+        rev, r = self.older()
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.lines(r)
+        self.assertIn(f"what changed since revision {rev}, which you approved", self.block(r))
+        at = lines.index(GATE_OLD)
+        self.assertEqual([ENTRY, "", GATE_OLD, ""], lines[at - 2:at + 2])
+        self.assertNotIn(GATE_RISKY, lines)
+        self.assertEqual(DELTA_OFFER_WITH, self.last_line(r))
+        self.assertNotIn("break check", self.run_plan("--next").stdout)
+        full = self.gate(RISKY_FULL)
+        self.assertEqual(0, full.returncode, full.stdout)
+        risk = next(l for l in RISKY_FULL.split(NL) if l.startswith("Risk: "))
+        lines = self.lines(full)
+        self.assertEqual([risk, "", GATE_OLD, ""], lines[lines.index(risk):lines.index(risk) + 4])
+        self.assertEqual(OFFER_WITH, self.last_line(full))
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.record(r)
+        self.assertEqual(1, self.cp.approval_era(str(self.plan)))
+        self.assertTrue(self.cp.gate_seen(str(self.plan)))
+        self.assertNotIn("break check", self.run_plan("--next").stdout)
+        again = self.gate(with_amendment(RISKY_FULL, ENTRY, ENTRY2))
+        self.assertEqual(0, again.returncode, again.stdout)
+        self.assertIn("what changed since revision", self.block(again))
+        self.assertNotIn("Break check", self.block(again))
+        self.assertNotIn("as a fourth choice", again.stdout)
+
+    def test_a_record_the_approval_check_refuses_is_no_older_approval(self):
+        """An agent at a gate of this version wrote the record without its
+        token, and printed the block again. As an older approval, the block
+        said the check was not planned, and the corrected record then brought
+        it in. The block says what approving it does."""
+        rev = self.rev(RISKY_FULL)
+        self.gate(RISKY_FULL)
+        self.log.write_text(f'Approved by: "approve" (typed at the gate); plan: p.md@{rev}' + NL,
+                            encoding="utf-8")
+        again = self.gate(RISKY_FULL)
+        self.assertEqual(0, again.returncode, again.stdout)
+        risk = next(l for l in RISKY_FULL.split(NL) if l.startswith("Risk: "))
+        lines = self.lines(again)
+        self.assertEqual([risk, "", GATE_RISKY, ""], lines[lines.index(risk):lines.index(risk) + 4])
+        self.assertNotIn(GATE_OLD, lines)
+        self.assertEqual(OFFER_WITHOUT, self.last_line(again))
+        # The corrected record, with the token of the block just shown.
+        with open(self.log, "a", encoding="utf-8", newline=NL) as fh:
+            fh.write(approval_line(rev, self.cp.gate_token(rev, 2)) + NL)
+        self.assertEqual(0, self.run_plan("--approval", "p.approval.log").returncode)
+        self.assertEqual(2, self.cp.approval_era(str(self.plan)))
+        self.assertTrue(self.cp.break_check(str(self.plan),
+                                            self.cp.strip_fences(RISKY_FULL))["owed"])
+
+    def test_a_plan_approved_with_n_a_only_reads_by_its_mark(self):
+        """`--approval` offers `gate-token: n/a` to a record without a token,
+        and accepts it. It says nothing of which block was shown, so a risky
+        plan so approved owes the check, and every gate says so."""
+        rev = self.rev(RISKY_FULL)
+        self.gate(RISKY_FULL)
+        self.log.write_text(approval_line(rev, "n/a (predates gate tokens)") + NL,
+                            encoding="utf-8")
+        self.assertEqual(0, self.run_plan("--approval", "p.approval.log").returncode)
+        self.assertIsNone(self.cp.approval_era(str(self.plan)))
+        self.assertTrue(self.cp.break_check(str(self.plan),
+                                            self.cp.strip_fences(RISKY_FULL))["owed"])
+        full = self.gate(RISKY_FULL)
+        risk = next(l for l in RISKY_FULL.split(NL) if l.startswith("Risk: "))
+        lines = self.lines(full)
+        self.assertEqual([risk, "", GATE_RISKY, ""], lines[lines.index(risk):lines.index(risk) + 4])
+        self.assertEqual(OFFER_WITHOUT, self.last_line(full))
+        delta = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertIn(f"what changed since revision {rev}, which you approved", self.block(delta))
+        self.assertIn(GATE_RISKY, self.lines(delta))
+        self.assertNotIn(GATE_OLD, self.lines(delta))
+        self.assertEqual(DELTA_OFFER_WITHOUT, self.last_line(delta))
+        self.assertIn(" · break check ✗ · ", self.run_plan("--next").stdout)
+
+    def test_the_label_in_the_approval_of_that_gate_brings_it_in(self):
+        _rev, r = self.older()
+        self.record(r, '"approve, with the break check" (selected at the gate)')
+        self.assertEqual(1, self.cp.approval_era(str(self.plan)))
+        self.assertNotIn("Break check", self.log.read_text(encoding="utf-8"))
+        self.assertIn(" · break check ✗ · ", self.run_plan("--next").stdout)
+        again = self.gate(with_amendment(RISKY_FULL, ENTRY, ENTRY2))
+        self.assertNotIn("as a fourth choice", again.stdout)
+
+    def test_a_delta_after_an_older_approval_whose_risk_line_changed_shows_it_in_full(self):
+        rev = self.rev(FULL_PLAN)
+        self.gate(FULL_PLAN)
+        self.log.write_text(approval_line(rev, self.cp.gate_token(rev, 1)) + NL, encoding="utf-8")
+        risky = "- A2, at the gate. Old: risk normal. New: risk high-risk."
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY, risky))
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.lines(r)
+        risk = next(l for l in RISKY_FULL.split(NL) if l.startswith("Risk: "))
+        self.assertEqual(["", GATE_OLD, ""], lines[lines.index(risk) + 1:lines.index(risk) + 4])
+        self.assertEqual(DELTA_OFFER_WITH, self.last_line(r))
+
+    def test_a_delta_after_a_newer_approval_with_the_risk_line_standing_says_nothing(self):
+        self.approved(RISKY_FULL)
+        self.assertEqual(2, self.cp.approval_era(str(self.plan)))
+        r = self.gate(with_amendment(RISKY_FULL, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertNotIn("Break check", self.block(r))
+        self.assertNotIn("as a fourth choice", r.stdout)
+
+
+class BreakCheckLabelTests(unittest.TestCase):
+    """An agent may record the option the human picked and nothing else: an
+    `Approved by:` record quoting one of the two labels is the word, read the
+    way `--approval` reads a label, at its place in the log. The last word
+    wins, whichever form it has; a later plain approval cancels nothing."""
+
+    setUp = BreakCheckApprovalEraTests.setUp
+    rev = BreakCheckApprovalEraTests.rev
+    era_of = BreakCheckApprovalEraTests.era_of
+
+    def check(self, plan, *records):
+        self.era_of(*records)
+        return self.cp.break_check(str(self.plan), self.cp.strip_fences(plan))
+
+    def said(self, plan, message):
+        rev = self.rev(plan)
+        return (f"Approved by: {message}; plan: p.md@{rev}; gate-token: "
+                f"{self.cp.gate_token(rev, 2)}")
+
+    def test_each_label_alone_is_the_word(self):
+        for plan in (NEXT_PLAN, RISKY_PLAN):
+            for message, word, owed in (
+                    ('"approve, with the break check" (selected at the gate)', "asked", True),
+                    ('"approve, without the break check" (selected at the gate)', "declined",
+                     False),
+                    ('"approve, with the break check" (typed at the gate)', "asked", True),
+                    ('“Approve, with the break check.” (selected at the gate)', "asked", True),
+                    ('"approve, without the break check!" (typed at the gate)', "declined",
+                     False),
+                    ('"approve, with the break check (selected at the gate)"', "asked", True),
+                    ('"approve, without the break check (typed at the gate)"', "declined",
+                     False)):
+                found = self.check(plan, self.said(plan, message))
+                self.assertEqual((word, owed), (found["word"], found["owed"]), (plan, message))
+            for message in ('"approve" (selected at the gate)',
+                            '"approve, with the break check please" (typed at the gate)',
+                            '"approve, and the break check too"'):
+                self.assertIsNone(self.check(plan, self.said(plan, message))["word"], message)
+
+    def approval_check(self):
+        """The real `--approval`, on the plan and the log as they stand."""
+        return subprocess.run([sys.executable, SCRIPT, str(self.plan), "--approval",
+                               str(self.log)], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60)
+
+    def test_a_label_is_a_word_where_it_says_how_it_arrived_with_a_token_of_its_revision(self):
+        """What `--approval` requires of the record itself: a bare label is
+        refused, and so is a token of another revision; such a record carries
+        no word, and the plain approval the agent writes after it leaves the
+        plan as its gate said. The way the label arrived closes the quoted
+        message: said first, or followed by more words, the message is not
+        the label, which `--approval` accepts as any message."""
+        rev, other = self.rev(RISKY_PLAN), self.rev(NEXT_PLAN)
+        new, old = self.cp.gate_token(rev, 2), self.cp.gate_token(rev, 1)
+        plain = approval_line(rev, new)
+        self.plan.write_text(RISKY_PLAN, encoding="utf-8")
+        for label, word in ((self.cp.BREAK_ASKED, "asked"), (self.cp.BREAK_DECLINED, "declined")):
+            for shape, token, want, accepted in (
+                    ('"{}"', new, None, False),
+                    ('"{}" (selected at the gate)', new, word, True),
+                    ('"{} (selected at the gate)"', new, word, True),
+                    ('"{}" (selected at the gate).', new, word, True),
+                    ('"{} (typed at the gate)."', new, word, True),
+                    ('"{}" (typed at the gate)', old, word, True),
+                    ('"{}" (typed at the gate)', "n/a (predates gate tokens)", word, True),
+                    ('"{}" (selected at the gate)', self.cp.gate_token(other, 2), None, False),
+                    ('"{}" (selected at the gate)', None, None, False),
+                    ('(selected at the gate) "{}"', new, None, True),
+                    ('"{}" (selected at the gate) and then the other one', new, None, True)):
+                said = f"Approved by: {shape.format(label)}; plan: p.md@{rev}" + (
+                    f"; gate-token: {token}" if token else "")
+                self.assertEqual(want, self.check(RISKY_PLAN, said, plain)["word"],
+                                 (label, shape, token))
+                self.log.write_text(said + NL, encoding="utf-8")
+                r = self.approval_check()
+                self.assertEqual(0 if accepted else 1, r.returncode,
+                                 (label, shape, token, r.stdout))
+        # The refused bare label, then the human's plain approval: the check
+        # stays as the gate said, planned.
+        found = self.check(RISKY_PLAN, f'Approved by: "{self.cp.BREAK_DECLINED}"; plan: p.md@{rev}; '
+                                       f'gate-token: {new}', plain)
+        self.assertEqual({"owed": True, "why": "this plan is marked high-risk", "word": None},
+                         found)
+
+    def test_a_refusal_about_the_plan_leaves_the_word_standing(self):
+        """`--approval` refuses a plan still asking a BLOCKING question
+        whatever its record says. The human chose the label at a gate they
+        saw, so the word stands: a decision, recorded in `break_word`."""
+        asking = re.sub(r"(?m)^BLOCKING.*$",
+                        "BLOCKING — I will not guess:\n- does the limit count characters?",
+                        RISKY_PLAN)
+        self.assertNotEqual(RISKY_PLAN, asking)
+        rev = self.rev(asking)
+        self.plan.write_text(asking, encoding="utf-8")
+        for label, word in ((self.cp.BREAK_ASKED, "asked"), (self.cp.BREAK_DECLINED, "declined")):
+            said = (f'Approved by: "{label}" (selected at the gate); plan: p.md@{rev}; '
+                    f'gate-token: {self.cp.gate_token(rev, 2)}')
+            self.assertEqual(word, self.check(asking, said)["word"], label)
+            r = self.approval_check()
+            self.assertEqual(1, r.returncode, r.stdout)
+            self.assertIn("UNANSWERED BLOCKING", r.stdout)
+
+    def test_a_risky_plan_approved_without_it_at_this_gate_does_not_owe_it(self):
+        found = self.check(RISKY_PLAN, self.said(
+            RISKY_PLAN, '"approve, without the break check" (selected at the gate)'))
+        self.assertEqual({"owed": False, "why": "the human declined it", "word": "declined"},
+                         found)
+        self.assertEqual(2, self.cp.approval_era(str(self.plan)))
+        self.assertEqual(["Break check: left out, as you said.", ""],
+                         self.cp.break_gate_lines(found))
+        self.assertIsNone(self.cp.break_offer_line(found, "p.approval.log"))
+
+    def test_the_last_word_wins_whichever_form_it_has(self):
+        asked = self.said(NEXT_PLAN, '"approve, with the break check" (selected at the gate)')
+        declined = self.said(NEXT_PLAN, '"approve, without the break check" (selected at the '
+                                        'gate)')
+        plain = self.said(NEXT_PLAN, '"approve" (typed at the gate)')
+        for want, records in (("declined", (asked, DECLINED)),
+                              ("asked", (DECLINED, asked)),
+                              ("asked", (declined, ASKED)),
+                              ("declined", (ASKED, declined)),
+                              ("declined", (asked, declined)),
+                              ("asked", (asked, plain)),
+                              ("declined", (declined, plain, RELEASE))):
+            self.assertEqual(want, self.check(NEXT_PLAN, *records)["word"], records)
+
+
+class BreakCheckOlderApprovalNextTests(unittest.TestCase):
+    """A high-risk plan approved before 0.65.0, with no word and none of the
+    check's files, reads in `--next` and `--as-built` as the same plan without
+    the risk mark: no cell, the same `Next:`, the same stop, and check-breaks
+    never asked."""
+
+    STEPS = NextStepTests.STEPS
+    setUp = BreakCheckNextTests.setUp
+    put = BreakCheckNextTests.put
+    reach = BreakCheckNextTests.reach
+    at = BreakCheckNextTests.at
+    era = 1
+
+    def test_every_step_reads_as_the_plan_without_the_risk_mark(self):
+        def bare(evidence):
+            return re.sub(r"[0-9a-f]{12}", "<rev>", evidence)
+        for pause in ("pause", "skip", "phased"):
+            for upto in self.STEPS:
+                plans = [p.replace("red pause: pause", "red pause: " + pause)
+                         for p in (RISKY_PLAN, NEXT_PLAN)]
+                self.reach(upto, plans[0])
+                risky = self.at()
+                self.reach(upto, plans[1])
+                plain = self.at()
+                state = (pause, upto)
+                self.assertNotIn("break check", risky[1], state)
+                self.assertEqual(bare(plain[1]), bare(risky[1]), state)
+                self.assertEqual(plain[2], risky[2], state)
+                self.assertEqual(plain[0], risky[0], state)
+        self.assertEqual([], self.calls)
+
+    def test_a_word_in_the_log_makes_it_owed_whatever_the_approval(self):
+        self.reach("release", RISKY_PLAN, ASKED)
+        stop, evidence, nxt = self.at((1, VERDICT_NO_LIST))
+        self.assertIn("release recorded ✓ · break check ✗ · verification ✗", evidence)
+        self.assertTrue(nxt.startswith("Next: 8: implement what the human released, then the "
+                                       "break check, then 8.3:"), nxt)
+        self.assertEqual("none", stop)
+
+    def test_a_file_of_it_shows_the_item_for_its_reason(self):
+        self.reach("release", RISKY_PLAN)
+        self.put("p.breaks.txt", "test: run" + NL)
+        found = self.cp.next_step(self.plan)
+        self.assertIn(("break check", "n/a",
+                       "this plan was first approved before the gate named the break check"),
+                      found["evidence"])
+        self.assertEqual([], self.calls)
+
+    def test_the_as_built_block_reads_as_the_plan_without_the_risk_mark(self):
+        def block(plan):
+            self.put("p.md", plan)
+            rev = self.cp.plan_revision(self.cp.strip_fences(plan))
+            self.put("p.approval.log", approval_line(rev, self.cp.gate_token(rev, 1)) + NL)
+            return self.cp.as_built_lines(self.plan, self.cp.strip_fences(plan), "")
+        risky, plain = block(RISKY_LANE), block(LANE_PLAN)
+        self.assertNotIn("break check", NL.join(risky).lower())
+        self.assertEqual(plain, risky)
+        self.assertEqual([], self.calls)
+
+
 # ------------------------------------------------------------------ the cases
 # The format's own example, read the way the spec-surface tests read it, and
 # what the gate prints of its `Behavior flow`. That print is the one the owner
@@ -4923,6 +6653,309 @@ class CasesModeTests(unittest.TestCase):
         r = self.ask("p.md", "--cases")
         self.assertEqual(0, r.returncode, r.stdout)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.dir.iterdir()})
+
+
+NOTE = "check-plan: NOTE — items under `Proceeding unless you object`"
+_CP_SPEC = importlib.util.spec_from_file_location("cp_proceeding", SCRIPT)
+CP = importlib.util.module_from_spec(_CP_SPEC)
+_CP_SPEC.loader.exec_module(CP)
+
+
+class ProceedingAtTheGateTests(unittest.TestCase):
+    """0.66.0, the owner's request: the gate prints the plan's own judgment
+    calls, `Proceeding unless you object`, under the `Risk:` line, in the shape
+    the hand-over gives its calls, and the list says nothing twice. Until then
+    the block stopped above the list, and its words were on screen at 12 of
+    117 pilot gates."""
+
+    START, END = GatePresentationTests.START, GatePresentationTests.END
+    setUp = AmendmentGateTests.setUp
+    run_plan = AmendmentGateTests.run_plan
+    gate = AmendmentGateTests.gate
+    block = AmendmentGateTests.block
+    record = AmendmentGateTests.record
+    approved = AmendmentGateTests.approved
+    CALL = ("1. A partial capture goes through the capture route as it is, with no route "
+            "of its own. The other way leaves that route's contract untouched and gives "
+            "clients a second route to call.")
+    # The format's example until 0.66.0: two bullets, each a flow step said again.
+    REPEATS = ("- Reject zero and negative capture amounts." + NL
+               + "- Prevent a second capture of the released remainder.")
+
+    def tearDown(self):
+        shutil.rmtree(str(self.dir), True)
+
+    def note(self, r):
+        """The note's lines, the first one included, or [] when there is none."""
+        out = r.stdout.split(NL)
+        at = next((i for i, l in enumerate(out) if l.startswith(NOTE)), None)
+        if at is None:
+            return []
+        end = next((i for i in range(at + 1, len(out)) if not out[i].startswith("  item ")),
+                   len(out))
+        return out[at:end]
+
+    # ---------------------------------------------------------- on the gate
+    def test_the_list_stands_under_the_break_check_and_above_the_hold_out(self):
+        r = self.gate(EXAMPLE)
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.block(r).split(NL)
+        self.assertIn("Proceeding unless you object", lines, "the gate does not print the list")
+        at = lines.index("Proceeding unless you object")
+        self.assertEqual([self.CALL, "", "Hold-out"], lines[at + 1:at + 4])
+        risk = next(i for i, l in enumerate(lines) if l.startswith("Risk: "))
+        check = next(i for i, l in enumerate(lines) if l.startswith("Break check: "))
+        self.assertLess(risk, check)
+        self.assertEqual(at - 2, check, "the list does not follow the break check")
+
+    def test_the_list_ends_where_amendments_begin(self):
+        """`Amendments` ends a section from 0.66.0. The format puts it right
+        after the list when a plan has no `Decisions confirmed in session`, and
+        without the boundary every amendment reached the gate as one more
+        call, and made the list read as changed."""
+        self.assertEqual("Proceeding unless you object" + NL + self.CALL,
+                         CP._gate_visible(with_amendment(EXAMPLE, ENTRY))[
+                             "Proceeding unless you object"])
+        rev = self.approved(EXAMPLE)
+        r = self.gate(with_amendment(EXAMPLE, ENTRY))
+        self.assertEqual(0, r.returncode, r.stdout)
+        b = self.block(r)
+        self.assertEqual(1, b.count("A1, at the phase 2 checkpoint"), b)
+        self.assertIn(f"Otherwise unchanged since revision {rev}: the decision summary, the "
+                      "`Risk:` line, Proceeding unless you object, Hold-out,", b)
+
+    def test_a_call_that_opens_with_a_sections_word_stays_in_the_list(self):
+        """Every section pattern accepts a bullet and an indent, so a call that
+        opened with a section's word ended the list there, and the gate printed
+        what came before it as the whole list. Two of the pilot's 118 lists
+        lost a call that way. Inside the list a bullet, a number or an indented
+        line is a call, never the start of another section, so a call that
+        opens with `Assumptions` no longer stands in for that section either."""
+        calls = (self.CALL + NL
+                 + "   Contract changes stay additive, so no client has to move." + NL
+                 + "- Hold-out tests stay sealed until review. The other way runs them at once." + NL
+                 + "- Risk: the remainder may lapse before a capture. The other way holds it." + NL
+                 + "- Assumptions stay as the plan writes them. The other way asks first.")
+        plan = EXAMPLE.replace(self.CALL, calls)
+        visible = CP._gate_visible(plan)
+        self.assertEqual("Proceeding unless you object" + NL + calls,
+                         visible["Proceeding unless you object"])
+        self.assertEqual(CP._gate_visible(EXAMPLE)["Assumptions"], visible["Assumptions"])
+        r = self.gate(plan)
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.block(r).split(NL)
+        self.assertIn("Proceeding unless you object", lines, "the gate does not print the list")
+        at = lines.index("Proceeding unless you object")
+        want = calls.split(NL) + ["", "Hold-out"]
+        self.assertEqual(want, lines[at + 1:at + 1 + len(want)])
+
+    def test_a_section_written_as_a_bullet_still_starts_where_the_list_has_ended(self):
+        """The calls end at the next section's heading, so a section the plan
+        writes as a bullet further down is that section again; and a hold-out
+        written as a bullet straight after the calls is still the hold-out,
+        since `holdout_block` finds it by its shape."""
+        gaps = "Known gaps" + NL + "- `settlement-batch` has no consumer contract; only `checkout-web` is pinned."
+        self.assertIn(gaps, EXAMPLE)
+        bullet = "- Known gaps: `settlement-batch` has no consumer contract; only `checkout-web` is pinned."
+        visible = CP._gate_visible(EXAMPLE.replace(gaps, bullet))
+        self.assertIn("Known gaps", visible)
+        self.assertEqual(bullet, visible["Known gaps"])
+        hold = "Hold-out: not required — read path" + NL
+        self.assertIn(hold, FULL_PLAN)
+        plan = FULL_PLAN.replace(hold, "").replace(
+            "- zero capture rejected" + NL, "- zero capture rejected" + NL + "- " + hold)
+        visible = CP._gate_visible(plan)
+        self.assertEqual("Proceeding unless you object:" + NL + "- zero capture rejected",
+                         visible["Proceeding unless you object"])
+        self.assertEqual("- " + hold.strip(), visible.get("Hold-out"))
+
+    def test_a_changed_call_that_opens_with_a_sections_word_shows_in_the_delta(self):
+        """Cut off, a call changed by an amendment never reached the block, and
+        the block named the list as unchanged."""
+        calls = self.CALL + NL + "- Contract changes stay additive. The other way versions the route."
+        before = EXAMPLE.replace(self.CALL, calls)
+        self.approved(before)
+        after = before.replace("versions the route.", "adds a second route.")
+        entry = "- A1, at the gate. Old: versions the route. New: adds a second route."
+        r = self.gate(with_amendment(after, entry))
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.block(r).split(NL)
+        self.assertIn("- Contract changes stay additive. The other way adds a second route.", lines)
+        self.assertIn("Changed since then, and shown in full above: Proceeding unless you "
+                      "object.", lines)
+
+    def test_only_a_heading_on_its_own_line_is_an_amendments_boundary(self):
+        """A line of prose that opens with the word, or a title that does, ended
+        the section it stood in: a flow lost its walks, and a titled plan that
+        passed before failed. The heading counts with a bracket or a colon,
+        with no entry under it yet; and a title that is the heading alone is
+        refused as a title, as one that opens with any section's name is."""
+        prose = "Amendments to a capture are not possible once it is captured."
+        plan = EXAMPLE.replace("Current flow" + NL, prose + NL + "Current flow" + NL, 1)
+        self.assertIn("Flow after change", CP._gate_visible(plan)["Behavior flow"])
+        title = "# A merchant may capture less than was authorized"
+        self.assertIn(title, EXAMPLE)
+        r = run(EXAMPLE.replace(title, "# Amendments to a capture keep the original authorization", 1))
+        self.assertEqual(0, r.returncode, r.stdout)
+        r = run(EXAMPLE.replace(title, "# Amendments", 1))
+        self.assertEqual(1, r.returncode, r.stdout)
+        self.assertIn("which reads as a section, not as a title", r.stdout)
+        bracket = EXAMPLE.replace("Risk level:", "Amendments (none yet):" + NL + "Risk level:", 1)
+        self.assertEqual("Proceeding unless you object" + NL + self.CALL,
+                         CP._gate_visible(bracket)["Proceeding unless you object"])
+
+    def test_an_amendments_heading_with_words_ends_the_list_and_holds_the_entries(self):
+        """A heading that carries words, with its entries straight under it, is
+        the heading for both of its readers: the list ends there, and after an
+        amendment the block shows the entry once and the list as unchanged."""
+        self.approved(EXAMPLE)
+        other = EXAMPLE.replace("returns `409` with no state change",
+                                "returns `422` with no state change", 1)
+        self.assertNotEqual(EXAMPLE, other)
+        entry = "- A1, at the gate. Old: a later capture returns `409`. New: it returns `422`."
+        amended = other.replace(self.CALL + NL, self.CALL + NL + "Amendments since approval:"
+                                + NL + entry + NL, 1)
+        self.assertEqual("Proceeding unless you object" + NL + self.CALL,
+                         CP._gate_visible(amended)["Proceeding unless you object"])
+        self.assertEqual([entry], CP.amendment_entries(amended))
+        r = self.gate(amended)
+        self.assertEqual(0, r.returncode, r.stdout)
+        block = self.block(r)
+        self.assertEqual(1, block.count("Old: a later capture returns `409`"), block)
+        changed = [l for l in block.split(NL) if l.startswith("Changed since then")]
+        self.assertTrue(changed, block)
+        self.assertNotIn("Proceeding unless you object", changed[0])
+
+    def test_a_title_that_opens_with_amendments_leaves_the_entries_to_the_heading(self):
+        """A title that opens with the word is no heading for either reader:
+        the plan passes, and at its first amendment the entries are read under
+        `Amendments`, not under the title, where there are none."""
+        title = "# A merchant may capture less than was authorized"
+        self.assertIn(title, EXAMPLE)
+        titled = EXAMPLE.replace(title, "# Amendments to a capture keep the original authorization")
+        self.approved(titled)
+        other = titled.replace("returns `409` with no state change",
+                               "returns `422` with no state change", 1)
+        entry = "- A1, at the gate. Old: a later capture returns `409`. New: it returns `422`."
+        amended = with_amendment(other, entry)
+        self.assertEqual([entry], CP.amendment_entries(amended))
+        r = self.gate(amended)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn(entry, self.block(r))
+
+    def test_a_changed_list_is_shown_in_full_after_an_amendment(self):
+        self.approved(EXAMPLE)
+        other = self.CALL.replace("a second route", "a route of their own")
+        entry = ("- A1, at the gate. Old: clients get a second route. "
+                 "New: clients get a route of their own.")
+        r = self.gate(with_amendment(EXAMPLE.replace(self.CALL, other), entry))
+        self.assertEqual(0, r.returncode, r.stdout)
+        lines = self.block(r).split(NL)
+        self.assertIn("Proceeding unless you object", lines, "the delta does not show the list")
+        at = lines.index("Proceeding unless you object")
+        self.assertEqual(other, lines[at + 1])
+        self.assertIn("Changed since then, and shown in full above: Proceeding unless you "
+                      "object.", lines)
+
+    # ---------------------------------------------------------- said twice
+    def test_items_that_repeat_a_flow_step_are_named_and_the_plan_still_passes(self):
+        r = run(EXAMPLE.replace(self.CALL, self.REPEATS))
+        self.assertEqual(0, r.returncode, r.stdout)
+        note = self.note(r)
+        self.assertEqual(3, len(note), r.stdout)
+        self.assertTrue(note[1].startswith(
+            "  item 1: '- Reject zero and negative capture amounts.' — Behavior flow: "
+            "'- Zero, negative, and over-authorized amounts stay rejected;"), note[1])
+        self.assertTrue(note[2].startswith(
+            "  item 2: '- Prevent a second capture of the released remainder.' — "
+            "Behavior flow: '4. (new) A later capture, including of the released "
+            "remainder,"), note[2])
+
+    def test_an_item_that_repeats_a_line_of_the_top_is_named_against_it(self):
+        """A word's ending does not hide it: `deciding` is `decide` again."""
+        line = "'2. Decide the hold-out: write the 2 sealed tests, or decline.'"
+        for item in ("- Decide the hold-out: write the 2 sealed tests, or decline.",
+                     "- Deciding the hold-out: writing the 2 sealed tests, or declining."):
+            r = run(EXAMPLE.replace(self.CALL, item))
+            self.assertEqual(0, r.returncode, r.stdout)
+            self.assertEqual(["  item 1: " + repr(item) + " — the decision summary: " + line],
+                             self.note(r)[1:])
+
+    def test_an_item_that_answers_the_blocking_question_is_named_against_it(self):
+        """`BLOCKING` is not on the gate, but the human answers it at the same
+        stop: a default that answers it is the same question twice."""
+        item = "- Release the authorization remainder when the original authorization expires."
+        r = run(EXAMPLE.replace(self.CALL, item))
+        self.assertEqual(0, r.returncode, r.stdout)
+        note = self.note(r)
+        self.assertEqual(2, len(note), r.stdout)
+        self.assertTrue(note[1].startswith("  item 1: " + repr(item)
+                                           + " — BLOCKING — I will not guess: "), note[1])
+
+    def test_a_call_that_names_a_flow_step_and_adds_the_other_way_is_not_named(self):
+        """The share is of the item's words, not of the line's: a call may name
+        what a flow step names, so long as most of what it says is new. A
+        short line all of whose words stand in a long call, as `Answer the
+        BLOCKING question.` does here, is not a repeat of it either."""
+        item = ("- A later capture, including of the released remainder, returns `409`; the "
+                "other way returns `422` and lets clients retry with a new idempotency key.")
+        r = run(EXAMPLE.replace(self.CALL, item))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual([], self.note(r))
+        self.assertEqual([], self.note(run(EXAMPLE)))
+        holds = ("- Answer the BLOCKING question with the expiry default; the other way holds "
+                 "the remainder until someone releases it by hand.")
+        self.assertEqual([], self.note(run(EXAMPLE.replace(self.CALL, holds))))
+
+    def test_an_item_of_fewer_than_four_words_is_not_weighed(self):
+        """Under four words, one or two shared words are most of an item, and
+        the note would name a short item beside any line that uses them."""
+        r = run(EXAMPLE.replace(self.CALL, "- Released remainder expires."))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual([], self.note(r))
+
+    def test_a_list_above_the_risk_line_is_not_weighed_against_itself(self):
+        """Where a plan puts the list above the `Risk:` line the top holds it,
+        and the note named every call against itself."""
+        block = "Proceeding unless you object" + NL + self.CALL + NL
+        risk = next(l for l in EXAMPLE.split(NL) if l.startswith("Risk: "))
+        plan = EXAMPLE.replace(block, "").replace(risk, block + NL + risk, 1)
+        self.assertLess(plan.index("Proceeding unless you object"), plan.index(risk))
+        r = run(plan)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual([], self.note(r))
+
+    def test_no_note_in_a_run_that_checks_an_approved_plan(self):
+        """`--post-approval` and `--approval` with its record say the plan is
+        approved, and `--from-description` is the CI recipe, after approval:
+        none of them has an approval log beside it."""
+        asked = ("BLOCKING — I will not guess" + NL + "- What happens to the released "
+                 "authorization remainder? Recommended answer: release it when the original "
+                 "authorization expires." + NL)
+        self.assertIn(asked, EXAMPLE)
+        plan = EXAMPLE.replace(self.CALL, self.REPEATS).replace(
+            asked, "BLOCKING — I will not guess: none — answered before approval" + NL)
+        self.assertEqual(3, len(self.note(run(plan))))
+        for flag in ("--post-approval", "--from-description"):
+            r = run(plan, [flag])
+            self.assertEqual(0, r.returncode, flag + NL + r.stdout)
+            self.assertEqual([], self.note(r), flag)
+        record = self.dir / "approval.log"
+        record.write_text(f'Approved by: "looks right, go"; plan: p.md@{revision(plan)}. '
+                          f'gate-token: {gate_token_of(plan)}.' + NL, encoding="utf-8")
+        r = run(plan, ["--approval", str(record)])
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual([], self.note(r), "--approval")
+
+    def test_no_note_once_the_plan_is_approved(self):
+        """After approval an edit to the plan is an amendment, and a note that
+        invites one for a line said twice would cost the human a gate."""
+        plan = EXAMPLE.replace(self.CALL, self.REPEATS)
+        self.assertEqual(3, len(self.note(self.gate(plan))))
+        self.approved(plan)
+        r = self.run_plan()
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertEqual([], self.note(r))
 
 
 if __name__ == "__main__":

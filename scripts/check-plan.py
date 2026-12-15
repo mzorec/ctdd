@@ -19,9 +19,11 @@ one `Next:` line naming the first step whose evidence is missing; it runs no
 test and writes nothing. One real session lost the skill's text at a
 compaction and went on without the red pause's content, without a saved
 verification and without step 9. This is what a hook, or a person, reads to
-pick a change up where it is. Exit 0 = a next step is named, or the change is
-done; 1 = the plan fails its checks or was amended since approval; 2 = it
-cannot run.
+pick a change up where it is. A plan that owes the break check, or left a
+file of it, has a `break check` item before `verification`, judged by
+`check-breaks.py --verify`, which runs nothing. Exit 0 = a next step is
+named, or the change is done; 1 = the plan fails its checks or was amended
+since approval; 2 = it cannot run.
 
 --as-built prints the block to fill in after a phase and at the hand-over:
 `How I built it`, one bullet per area, then `Judgment calls to review`, the
@@ -71,6 +73,19 @@ approval yet, `<name>.gate-dirty.txt`: what git reports changed or untracked
 before this change wrote anything, which `check-spec-surface.py --plan` reads.
 They are the only files this script writes. Under the block it prints the
 Approval record line to append.
+
+The break check. A plan marked `high-risk` owes it: once the tests are
+green, `check-breaks.py` breaks each line of logic the change wrote and
+records which tests notice. Any other plan owes it when the human asks. The
+gate says which under the `Risk:` line, and under a block that says so it
+tells the agent to offer the other choice; the human's word is a line in the
+approval log, as the pause's release is. `--as-built` asks for its results.
+A file changed since a run broke it, or a journal that cannot be used, is a
+finding for the human, on any plan. A plan first approved before 0.65.0, at a gate that never named the check,
+does not owe it on its mark alone: its first approval carries the older gate
+token, and only the human's word brings the check in. An approval that picks
+"approve, with the break check" or "approve, without the break check" is
+that word.
 
 --approval verifies the approval record against the current revision, and
 refuses a plan that still asks a BLOCKING question, as --post-approval does.
@@ -397,9 +412,17 @@ def plan_revision(text):
         approved_region(text).encode("utf-8")).hexdigest()[:12]
 
 
-def gate_token(revision):
+def gate_token(revision, era=2):
     """The eight hex characters `--gate` prints inside the presentation block
     and the Approval record must carry back.
+
+    There are two derivations. Since 0.65.0 the block names the break check,
+    and a record's token says which kind of block it was given against: era 2
+    is the one `--gate` prints now; era 1, the one before, still verifies. A
+    plan whose first approval carries an era-1 token was approved at a gate
+    that never named the check, and does not owe it on its risk mark alone
+    (`approval_era`); any era-2 record says a block naming it has been shown
+    (`gate_seen`).
 
     Derived from the plan revision, so it needs no stored state and any later
     run can recompute it: same plan, same token; amended plan, new token. Its
@@ -412,8 +435,8 @@ def gate_token(revision):
     determined to fake it can compute the same digest. It closes the accident,
     not the lie.
     """
-    return hashlib.sha256(
-        ("ctdd-gate:" + revision).encode("utf-8")).hexdigest()[:8]
+    seed = "ctdd-gate:" + revision if era == 1 else "ctdd-gate:2:" + revision
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
 
 
 def hidden_in_intended_change(text, required):
@@ -1039,11 +1062,49 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
             pass
 
 
+# One place a plan records what changed after it was shown at a gate. A real
+# change invented three ("Decided at the gate", "Amended at Phase 3
+# verification", "Amended at the review packet") and edited four more
+# amendments in place with no record at all, so nothing could print what had
+# changed, and six of nine re-presentations were byte-identical to the block
+# before them. No bullet prefix on the heading: an entry may itself open with
+# the word.
+_AMENDMENTS = r"^\s*(?:#{1,6}\s+)?[`*_]*amendments\b"
+# The heading on a line of its own, with a bracket or a colon at most.
+_AMENDMENTS_HEADING = r"^(?:#{1,6}\s+)?[`*_]*amendments[`*_]*\s*(?:\([^)]*\))?\s*:?[`*_]*\s*$"
+
+
+def _amendments_heading(lines, n):
+    """True when line `n` is the `Amendments` heading: the word on a line of
+    its own, or opening an unindented line whose next line is an entry.
+
+    One test for both readers: where the section above it ends, and where its
+    entries are read. As 0.66.0 was first built they disagreed. The first line
+    that opened with the word ended a flow at a sentence and failed a title
+    that did, and once the boundary asked for the word alone, a title that
+    opened with it was still where the entries were read, with none under it.
+    Of the pilot's 19 lines that open with the word, 17 stand alone and 2
+    carry words, with the entries straight under them.
+    """
+    line = lines[n]
+    if re.match(_AMENDMENTS_HEADING, line, re.I):
+        return True
+    if line[:1].isspace() or not re.match(_AMENDMENTS, line, re.I):
+        return False
+    after = next((l for l in lines[n + 1:] if l.strip()), "")
+    return bool(re.match(r"[-*]\s", after))
+
 # Sections REQUIRED does not carry, because each is conditional and so cannot be
 # a presence check. They appear here only as terminators: a gate-visible section
-# ends where the next section starts, whichever one that is.
+# ends where the next section starts, whichever one that is. `Amendments` is one
+# from 0.66.0, when the gate began printing `Proceeding unless you object`: in
+# six pilot plans `Amendments` came straight after that list, which would
+# otherwise have carried every amendment onto the gate as one of its calls.
+# The pattern here is the heading alone; `_section_bounds` also takes the
+# heading that carries words, by `_amendments_heading`.
 _EXTRA_BOUNDARIES = [
     ("decisions confirmed",  r"^\s*(?:[-*]\s+|#{1,6}\s+)?[`*_]*decisions?\s+confirmed\b"),
+    ("amendments",           _AMENDMENTS_HEADING),
     ("changed assertions",   r"^\s*(?:[-*]\s+|#{1,6}\s+)?[`*_]*changed\s+existing\s+assertions?\b"),
     ("colocated notes",      r"^\s*(?:[-*]\s+|#{1,6}\s+)?[`*_]*colocated\s+notes?\b"),
     ("ADR draft",            r"^\s*(?:[-*]\s+|#{1,6}\s+)?[`*_]*adr\s+draft\b"),
@@ -1081,19 +1142,32 @@ def _section_bounds(text):
     A section runs to the next section's first line, not to the next blank line
     or heading: the sections this is built for carry numbered walks, bullet
     lists and their own subheadings, and every cheaper terminator cuts one.
+
+    Inside `Proceeding unless you object` a bullet, a number or an indented
+    line is one of the plan's calls, never another section's first line: a
+    call that opened with a section's word ended the list there, and from
+    0.66.0 the gate would print what came before it as the whole list. Two of
+    the pilot's 118 lists lost a call that way. The one exception is the
+    hold-out's first line, which `holdout_block` finds by its shape.
     """
     lines = text.split(chr(10))
     pats = _boundary_patterns()
-    hits = []
-    for i, line in enumerate(lines):
-        for name, rx in pats:
-            if rx.match(line):
-                hits.append((i, name))
-                break
     # The hold-out is located by its block's shape, not by first match - see
     # `holdout_block`. Every other section keeps first-occurrence.
     hb = holdout_block(text)
     hold_line = _first_line(text, hb) if hb else None
+    hits = []
+    in_list = False
+    for i, line in enumerate(lines):
+        name = next((n for n, rx in pats if rx.match(line)), None)
+        if name is None and _amendments_heading(lines, i):
+            name = "amendments"
+        if name is None:
+            continue
+        if in_list and i != hold_line and (line[:1].isspace() or _ITEM.match(line)):
+            continue
+        in_list = name == "decision summary: proceeding"
+        hits.append((i, name))
     out = {}
     for n, (i, name) in enumerate(hits):
         end = hits[n + 1][0] if n + 1 < len(hits) else len(lines)
@@ -1108,7 +1182,12 @@ def _section_bounds(text):
 
 
 # The order the Gate presentation names, by the checker's own section keys.
-_GATE_SECTIONS = (("hold-out decision", "Hold-out"),
+# `Proceeding unless you object` first, under the `Risk:` line: the plan's own
+# judgment calls, printed from 0.66.0 at the owner's request, in the shape the
+# hand-over gives its `Judgment calls to review`. Until then the gate stopped
+# above the list, and its words were on screen at 12 of 117 pilot gates.
+_GATE_SECTIONS = (("decision summary: proceeding", "Proceeding unless you object"),
+                  ("hold-out decision", "Hold-out"),
                   ("behavior flow", "Behavior flow"),
                   ("known gaps", "Known gaps"),
                   ("assumptions", "Assumptions"),
@@ -1200,6 +1279,75 @@ def _gate_visible(text):
     for key, label in _GATE_SECTIONS:
         if key in bounds:
             out[label] = chr(10).join(lines[slice(*bounds[key])]).rstrip()
+    return out
+
+
+# ------------------------------------------------------------- said twice
+# From 0.66.0 the gate prints `Proceeding unless you object`, and the owner
+# asked that it say nothing the plan already says. Run on the pilot plans
+# before it shipped, this names 31 of 810 items, in 26 of 118 lists, 22 of
+# them against a line of the top; the format's example had two, both against
+# a flow step. A note, never a failure: shared words cannot tell a restatement
+# from a call that names the same thing and adds the other way, and they miss
+# a repeat made in other words.
+_WORD = re.compile(r"[a-z0-9_]{3,}")
+_COMMON = frozenset("the and for are with that this from not any each one when then than "
+                    "into its was has have will can but all out".split())
+
+
+def _stem(word):
+    for end in ("ing", "ed", "es", "s"):
+        if len(word) > len(end) + 3 and word.endswith(end):
+            word = word[:-len(end)]
+            break
+    return word[:-1] if len(word) > 4 and word.endswith("e") else word
+
+
+def _words(line):
+    return {_stem(w) for w in _WORD.findall(line.lower()) if w not in _COMMON}
+
+
+def _list_items(block):
+    """Each unindented bullet or number under a section's heading line, with
+    the indented lines under it joined on."""
+    items = []
+    for line in block.split(chr(10))[1:]:
+        if not line.strip():
+            continue
+        if not line[:1].isspace() and _ITEM.match(line):
+            items.append(line.strip())
+        elif items and line[:1].isspace():
+            items[-1] += " " + line.strip()
+    return items
+
+
+def proceeding_repeats(text):
+    """[(n, item, where, line)] for each item of `Proceeding unless you object`
+    at least seven tenths of whose words stand in one line of another part the
+    gate prints, or of `BLOCKING`, which the human answers at the same stop."""
+    visible = _gate_visible(text)
+    mine = heading_of("decision summary: proceeding")
+    if not visible.get(mine):
+        return []
+    # A plan that puts the list above the `Risk:` line has it in its top too,
+    # where every call would be found again, word for word.
+    parts = [(label, part.replace(visible[mine], ""))
+             for label, part in visible.items() if label != mine and part]
+    lines, bounds = _section_bounds(_untailed(text))
+    blocking = "decision summary: BLOCKING"
+    if blocking in bounds:
+        parts.append((heading_of(blocking), chr(10).join(lines[slice(*bounds[blocking])])))
+    pool = [(label, line.strip(), _words(line))
+            for label, part in parts for line in part.split(chr(10)) if line.strip()]
+    out = []
+    for n, item in enumerate(_list_items(visible[mine]), 1):
+        said = _words(item)
+        if len(said) < 4:
+            continue
+        best = max(((len(said & words) / len(said), label, line)
+                    for label, line, words in pool), default=None, key=lambda b: b[0])
+        if best and best[0] >= 0.7:
+            out.append((n, item, best[1], best[2]))
     return out
 
 
@@ -1677,24 +1825,19 @@ def tests_delta(base, text, renames):
 
 
 # ------------------------------------------------------------- amendments
-# One place a plan records what changed after it was shown at a gate. A real
-# change invented three ("Decided at the gate", "Amended at Phase 3
-# verification", "Amended at the review packet") and edited four more
-# amendments in place with no record at all, so nothing could print what had
-# changed, and six of nine re-presentations were byte-identical to the block
-# before them. No bullet prefix on the heading: an entry may itself open with
-# the word.
-_AMENDMENTS = r"^\s*(?:#{1,6}\s+)?[`*_]*amendments\b"
+# `_amendments_heading`, the heading, stands with the section boundaries,
+# which use it too.
 _OLD_FORM = re.compile(r"\bold\s*:", re.I)
 _NEW_FORM = re.compile(r"\bnew\s*:", re.I)
 
 
-def _entries(text, pattern):
-    """The unindented bullets under the heading `pattern` matches, each with
-    its indented continuation lines, ending at the next unindented line that
-    is not a bullet."""
+def _entries(text, pattern=None, start=None):
+    """The unindented bullets under a heading, the first line `pattern`
+    matches or else line `start`, each with its indented continuation lines,
+    ending at the next unindented line that is not a bullet."""
     lines = text.split(chr(10))
-    start = next((n for n, l in enumerate(lines) if re.match(pattern, l, re.I)), None)
+    if pattern is not None:
+        start = next((n for n, l in enumerate(lines) if re.match(pattern, l, re.I)), None)
     if start is None:
         return []
     out = []
@@ -1711,7 +1854,9 @@ def _entries(text, pattern):
 
 
 def amendment_entries(text):
-    return _entries(text, _AMENDMENTS)
+    lines = text.split(chr(10))
+    return _entries(text, start=next((n for n in range(len(lines))
+                                      if _amendments_heading(lines, n)), None))
 
 
 def recorded_changes(text):
@@ -1775,6 +1920,57 @@ def last_approved(plan_file, approval_path=None):
         return None
     m = re.search(r"@([0-9a-f]{12})\b", rec[starts[-1]:])
     return m.group(1) if m else None
+
+
+def _approval_records(plan_file):
+    """[(start, record, revision or None, token or None)] for each
+    `Approved by:` record of the approval log beside the plan, in order. A
+    record runs from its start to the next one's, as `--approval` reads it."""
+    if not plan_file or plan_file == "-":
+        return []
+    log = _slurp(_sidecar(plan_file, ".approval.log")) or ""
+    starts = [m.start() for m in re.finditer(r"(?im)^[ \t]*approved\s+by\s*:", log)]
+    found = []
+    for at, end in zip(starts, starts[1:] + [len(log)]):
+        rec = log[at:end]
+        rev = re.search(r"@([0-9a-f]{12})\b", rec)
+        tok = re.search(r"gate-token\s*:\s*([0-9a-f]{8}|n/a)\b", rec, re.I)
+        found.append((at, rec, rev.group(1) if rev else None,
+                      tok.group(1).casefold() if tok else None))
+    return found
+
+
+def approval_era(plan_file):
+    """Which kind of block the plan was first approved against: None with no
+    record; otherwise the first record carrying a gate token of the revision
+    it names decides, 2 for the era-2 token and 1 for the era-1 token. A
+    record with no token, or a token of neither kind for its revision, is a
+    botched one that `--approval` refused and the agent wrote again, and is
+    passed over. So is `gate-token: n/a`: `--approval` accepts it, and offers
+    it to a record that has no token, so it says nothing of which block was
+    shown, and the plan's mark decides. When no record carries a token of
+    either kind the plan reads as one with no approval of either era: None.
+    A later approval does not change the era: the plan was first approved
+    with the check named or without it."""
+    records = _approval_records(plan_file)
+    if not records:
+        return None
+    for _at, _rec, rev, tok in records:
+        if rev is None or tok is None:
+            continue
+        if tok == gate_token(rev, 2):
+            return 2
+        if tok == gate_token(rev, 1):
+            return 1
+    return None
+
+
+def gate_seen(plan_file):
+    """True when any approval record carries the era-2 token of the revision
+    it names: a block of this version, which names the break check, has been
+    in front of the human."""
+    return any(rev is not None and tok == gate_token(rev, 2)
+               for _at, _rec, rev, tok in _approval_records(plan_file))
 
 
 def gate_base(plan_file, approval_path=None, promote=False):
@@ -1855,6 +2051,10 @@ def gate_presentation(text, plan_src, tier, required_names, altitude, plan_file=
     Where the tests name the steps of `Flow after change`, that part prints
     with the cases under each step that changes; otherwise the cases are
     listed together just before `Tests by file:`.
+
+    Under the `Risk:` line it says whether the break check is planned, read
+    from the plan and the word in the approval log beside it: script output,
+    like the altitude table, and no part of the plan or its revision.
     """
     visible = _gate_visible(text)
     view, found, cases = cases_view(text)
@@ -1862,6 +2062,7 @@ def gate_presentation(text, plan_src, tier, required_names, altitude, plan_file=
     out += _top_lines(visible[_SUMMARY])
     if visible[_RISK_LINE]:
         out += [visible[_RISK_LINE], ""]
+    out += break_gate_lines(break_check(plan_file, text))
     for key, label in _GATE_SECTIONS:
         if label in visible and key == "behavior flow" and view == "flow":
             out += gate_flow_lines(cases, found, plan_file or plan_src) + [""]
@@ -1891,7 +2092,8 @@ def _constrained_line(text):
             "passes them, so each is constrained by a later slice: " + ", ".join(names) + ".", ""]
 
 
-def delta_presentation(base, text, plan_src, tier, base_rev, approved, altitude):
+def delta_presentation(base, text, plan_src, tier, base_rev, approved, altitude,
+                       plan_file=None):
     """(lines, eligible) - the block for a plan amended since `base`: the
     entries recorded since then, every gate-visible part that changed in full,
     a line naming the parts that did not, and what happened to the tests.
@@ -1900,6 +2102,13 @@ def delta_presentation(base, text, plan_src, tier, base_rev, approved, altitude)
     files and not from how the agent describes its edit: the same test names
     in both lanes with the same `covers:` lines, and the same expectations
     outside them, once a declared rename is applied.
+
+    The break check's paragraph prints while the plan has no approval yet,
+    when the `Risk:` line changed, or when the plan is approved and no gate of
+    it has shown the paragraph (`gate_seen`): under that line when it is
+    shown, and where it would stand when it is not. It is in full except in a
+    delta before any approval whose `Risk:` line did not change, which says it
+    in one line without the explanation.
     """
     fresh = new_changes(base, text)
     was, now = _gate_visible(base), _gate_visible(text)
@@ -1916,11 +2125,22 @@ def delta_presentation(base, text, plan_src, tier, base_rev, approved, altitude)
         out += ["Amendments since then:"] + amendments + [""]
     if decisions:
         out += ["Decisions confirmed since then:"] + decisions + [""]
+    # An approved plan none of whose records carries this version's token has
+    # never been shown the paragraph, so it prints in full.
+    unseen = approved and not gate_seen(plan_file)
+    check = (break_gate_lines(break_check(plan_file, text),
+                              short=not approved and _RISK_LINE not in changed)
+             if not approved or unseen or _RISK_LINE in changed else [])
     for label in changed:
         if label == _SUMMARY:
             out += _top_lines(now[label])
-        else:
-            out += [now[label], ""]
+            continue
+        if label != _RISK_LINE:
+            out += check
+            check = []
+        out += [now[label], ""] + check
+        check = []
+    out += check
     if changed:
         out += ["Changed since then, and shown in full above: " + ", ".join(changed) + "."]
     if gone:
@@ -2061,6 +2281,295 @@ def holdout_owed(text):
     return bool(value) and not value.startswith(_HOLDOUT_ANSWERED)
 
 
+# ------------------------------------------------------------ break check
+# 0.65.0, intent-born: once a change's tests are green, `check-breaks.py`
+# breaks each line of logic it wrote, once, and records which tests notice.
+# The owner decided that it runs without asking on a plan marked `high-risk`,
+# that the gate asks about it on any other plan, and that the tests it adds
+# need no second approval. No field is added to the plan: the human's word is
+# a line in the approval log, as the pause's release is, and this script
+# prints what each stop needs where it is needed. `--next` and `--as-built`
+# read the state through `break_state` and nothing else.
+_BREAK_WORD = re.compile(r"(?im)^[ \t]*break\s+check\s+(asked\s+for|declined)\s+by\s*:")
+BREAK_ASKED = "approve, with the break check"
+BREAK_DECLINED = "approve, without the break check"
+_BREAK_WHAT = ("Once the tests are green, each line of logic the change wrote is broken once to "
+               "see whether a test notices. A break no test notices gets a test, written without "
+               "asking you again and shown in the as-built block. In a trial this added about a "
+               "sixth to the agent's working time.")
+# `check-breaks.py --verify` ends on one verdict line; these are the ones a
+# note names. Any other verdict is quoted as it stands.
+_BREAK_NO_LIST = "check-breaks: no list of breaks yet."
+_BREAK_NOTES = (("a run of this plan's breaks is in progress", "running"),
+                ("a file is still broken", "a file is still broken"),
+                ("a file left broken was changed since", "a broken file was changed since"),
+                ("a journal cannot be used", "a journal cannot be used"))
+# A journal that nothing can put back without the human: a file changed since
+# it was broken, whose change `--restore --force` would discard, or a journal
+# that cannot be read. Each is a finding, whatever the plan owes.
+_BREAK_FINDINGS = ("a broken file was changed since", "a journal cannot be used")
+# What a journal beside the plan reads as on any plan, owed check or not.
+_BREAK_LEFT = ("running", "a file is still broken") + _BREAK_FINDINGS
+
+
+# How a record says its label arrived, after the closing quote or inside it,
+# with only quotes and punctuation after it.
+_PROVENANCE = re.compile(r"\s*\((?:selected|typed)\s+at\s+the\s+gate[^)]*\)"
+                         r"(?=[\"”’'.!,]*\s*$)", re.I)
+
+
+def _record_label(rec):
+    """The option label an `Approved by:` record quotes, or "" when it quotes
+    none or does not say how it arrived. `--approval` refuses a bare label,
+    so a record that does not say `(selected at the gate)` or `(typed at the
+    gate)`, after the closing quote or inside it, carries no word. The label
+    is read as `--approval` reads one: quotes and trailing punctuation off,
+    casefolded."""
+    said = re.search(r"approved\s+by\s*:\s*(.*?)\s*;\s*plan\s*:", rec, re.I | re.S) \
+        or re.search(r"approved\s+by\s*:\s*(.+)", rec, re.I)
+    if said is None:
+        return ""
+    quoted, arrived = _PROVENANCE.subn("", said.group(1).strip())
+    if not arrived:
+        return ""
+    # Punctuation after the provenance stays behind its closing quote, so
+    # quotes and trailing punctuation come off together.
+    return re.sub(r'^["“‘\']+|["”’\'.!,\s]+$', "", quoted.strip()).strip().casefold()
+
+
+def break_word(plan_file):
+    """The human's last word on the break check in the approval log beside
+    the plan: `asked`, `declined` or None. A `Break check asked for by:` or
+    `Break check declined by:` line is one; so is an `Approved by:` record
+    whose quoted message is one of the two labels the gate offers, since an
+    agent may write the option picked and nothing else. Such a record needs
+    what `--approval` requires of the record itself: it says how the label
+    arrived, and it carries a token of the revision it names, of either era,
+    or `n/a`. `--approval` also refuses for reasons about the plan, a
+    BLOCKING question still open or an approval that covers only the
+    amendment it dictated; the human still chose the label at a gate they
+    saw, so the word stands then. A later plain approval cancels nothing."""
+    if not plan_file or plan_file == "-":
+        return None
+    log = _slurp(_sidecar(plan_file, ".approval.log")) or ""
+    said = [(m.start(), "declined" if m.group(1).lower().startswith("declined") else "asked")
+            for m in _BREAK_WORD.finditer(log)]
+    labels = {BREAK_ASKED: "asked", BREAK_DECLINED: "declined"}
+    said += [(at, labels[_record_label(rec)]) for at, rec, rev, tok in
+             _approval_records(plan_file)
+             if _record_label(rec) in labels and rev is not None
+             and tok in ("n/a", gate_token(rev, 1), gate_token(rev, 2))]
+    return max(said)[1] if said else None
+
+
+def break_check(plan_file, text):
+    """{"owed", "why", "word"}: whether this plan owes the break check, why,
+    and the human's word on it (`asked`, `declined` or None), which is what
+    the gate tells the human and what `--next` and `--as-built` act on.
+
+    Risky is the predicate `plan_tier` reads, on the categorical line. The
+    word (`break_word`) decides, whatever the approval; an amendment does not
+    cancel it. With no word, a risky plan owes the check, unless it was first
+    approved before 0.65.0, at a gate that never named it (`approval_era`):
+    that approval does not cover the tests the check would add, and approving
+    a later block does not bring the check in. Only the word does."""
+    risky = bool(_HIGH_RISK.search(categorical_line(text) or ""))
+    word = break_word(plan_file)
+    if word == "asked":
+        return {"owed": True, "why": "the human asked for it", "word": word}
+    if word == "declined":
+        return {"owed": False, "why": "the human declined it", "word": word}
+    if risky and approval_era(plan_file) == 1:
+        return {"owed": False, "word": None,
+                "why": "this plan was first approved before the gate named the break check"}
+    return {"owed": risky, "why": "this plan is marked high-risk" if risky
+            else "this plan is not marked high-risk", "word": None}
+
+
+def break_gate_lines(check, short=False):
+    """The paragraph the gate prints under the `Risk:` line, for the human.
+    `short` leaves out what the check does: a delta whose `Risk:` line did
+    not change says only which way it goes and how to choose the other."""
+    what = "" if short else " " + _BREAK_WHAT
+    if check["word"] == "asked":
+        said = "Break check: planned, as you asked."
+    elif check["word"] == "declined":
+        said = "Break check: left out, as you said."
+    elif check["owed"]:
+        said = (f"Break check: planned, because {check['why']}.{what} To leave it out, "
+                f"choose \"{BREAK_DECLINED}\".")
+    else:
+        said = (f"Break check: not planned, because {check['why']}. To have it anyway, choose "
+                f"\"{BREAK_ASKED}\".{what}")
+    return [said, ""]
+
+
+def break_offer_line(check, log, delta=False):
+    """What the agent offers under a block that names the fourth choice: the
+    one that reverses what the plan would do. None once a word is given. In a
+    delta the line before it lets the agent carry on without a stop, so the
+    offer says it is for the stop."""
+    if check["word"] is not None:
+        return None
+    lead = "check-plan: if you stop for approval of this block, offer" if delta \
+        else "check-plan: offer"
+    if check["owed"]:
+        return (f"{lead} \"{BREAK_DECLINED}\" as a fourth choice beside approve, "
+                f"approve with changes and reject. It approves the plan as approve does. If the "
+                f"human chooses it, or says at any later stop to leave the break check out, also "
+                f"append to {log}: Break check declined by: \"<their message>\"")
+    return (f"{lead} \"{BREAK_ASKED}\" as a fourth choice beside approve, approve "
+            f"with changes and reject. It approves the plan as approve does. If the human "
+            f"chooses it, or asks for the break check at any later stop, also append to {log}: "
+            f"Break check asked for by: \"<their message>\"")
+
+
+def _load_breaks():
+    """The sibling that breaks a change's lines and keeps the record."""
+    path = Path(__file__).resolve().parent / "check-breaks.py"
+    spec = importlib.util.spec_from_file_location("check_breaks", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _breaks_recorded(plan_file):
+    """True when `<name>.breaks.log` holds at least one readable line. A run
+    creates the file before it has a result, so the file alone is no record.
+    A record that cannot be read is not taken for none."""
+    log = _sidecar(plan_file, ".breaks.log")
+    if not os.path.isfile(log):
+        return False
+    try:
+        lines, _bad = _load_breaks().read_record(log)
+    except (Exception, SystemExit):
+        return True
+    return bool(lines)
+
+
+def break_verdict(plan_file):
+    """(clean, note, verdict) of `check-breaks.py <plan> --verify`, which runs
+    no command and writes nothing. The note is what `--next` says in brackets:
+    `running`, `a file is still broken`, `a broken file was changed since`,
+    `a journal cannot be used`, `missing` for no list, or the verdict
+    itself."""
+    def verify(argv):
+        # A sibling that will not load verified nothing. One that exits is
+        # caught here too: the stop hook runs this, and a hook exiting 2 blocks.
+        try:
+            return _load_breaks().main(argv)
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 2
+    code, out = _quiet(verify, [plan_file, "--verify"])
+    # Uncut: a finding's verdict names the file, the break and the journal,
+    # and a cut at the usual length took the journal's path.
+    verdict = _says(out, 1000) or "check-breaks could not run"
+    if code == 0:
+        return True, "", verdict
+    if any(l.strip().startswith(_BREAK_NO_LIST) for l in out.split("\n")):
+        return False, "missing", verdict
+    return False, next((n for start, n in _BREAK_NOTES if verdict.startswith(start)),
+                       verdict), verdict
+
+
+def break_state(plan_file, text):
+    """The one reading of the break check that `--next` and `--as-built` share:
+    `break_check`'s three keys, and `recorded`, `present`, `state` (`yes`,
+    `no` or `n/a`), `note` and `verdict`.
+
+    Present when the plan owes it, the approval log carries a word, the list
+    or the journal exists, or the record holds a line; otherwise `--next` has
+    no item for it and prints what it printed before the check existed, a
+    risky plan approved before 0.65.0 included. Not
+    owed, it is `n/a` for its reason, unless a journal lies beside the plan:
+    a line broken on purpose that no test notices must not reach the
+    hand-over unseen, so then a run in progress, a file still broken, a
+    broken file changed since or a journal that cannot be used is `no`.
+    Owed, it is what `--verify` says, and only that is ever run."""
+    check = break_check(plan_file, text)
+    recorded = _breaks_recorded(plan_file)
+    journal = os.path.exists(_sidecar(plan_file, ".breaks.journal"))
+    present = check["owed"] or check["word"] is not None or recorded or journal or \
+        os.path.exists(_sidecar(plan_file, ".breaks.txt"))
+    found = dict(check, recorded=recorded, present=present, state=None, note="", verdict="")
+    if not check["owed"]:
+        found.update(state="n/a", note=check["why"])
+        if journal:
+            _clean, note, verdict = break_verdict(plan_file)
+            if note in _BREAK_LEFT:
+                found.update(state="no", note=note, verdict=verdict)
+        return found
+    clean, note, verdict = break_verdict(plan_file)
+    found.update(state="yes" if clean else "no", note=note, verdict=verdict)
+    return found
+
+
+def _implement_line(pause, log, name, before=""):
+    """The sentence the `verification` gap prints for the pause mode in force,
+    with `before` ahead of 8.3."""
+    run = f"{before}8.3: run the verification and save it to {name}.verify.log."
+    if pause == "skip":
+        return f"8: implement what the plan approves, then {run}"
+    if pause == "phased":
+        phase = max([int(n) for n in _PHASE_RELEASE.findall(log)] or [1])
+        return (f"8: implement through phase {phase}, the last one released, and stop at its "
+                f"checkpoint (8.7) unless it is already waiting there; when no phase remains, "
+                f"{run}")
+    return f"8: implement what the human released, then {run}"
+
+
+def _break_what(breaks):
+    """What `--as-built` says in brackets: the verdict without its last full
+    stop, or `no list of breaks yet` when there is no list."""
+    if breaks["note"] == "missing":
+        return "no list of breaks yet"
+    verdict = breaks["verdict"]
+    return verdict[:-1] if verdict.endswith(".") else verdict
+
+
+def _break_then(breaks, plan_file, checkpoint=False):
+    """What `--as-built` tells the agent to do before the hand-over, or at a
+    phase checkpoint before it stops there, since the human reads the code at
+    that stop. The check itself does not run at a checkpoint: once no phase
+    remains. Only what a run left behind is asked about there, so the last
+    line is never one a checkpoint reaches."""
+    command = _breaks_command(plan_file)
+    note = breaks["note"]
+    when = "before you stop" if checkpoint else "before the hand-over"
+    if note == "running":
+        return f"Let it end {when}."
+    if note == "a file is still broken":
+        return (f"Run {command} --restore, then {command}, before the hand-over."
+                if breaks["owed"] and not checkpoint
+                else f"Run {command} --restore {when}.")
+    if note in _BREAK_FINDINGS:
+        return ("The human has to settle it: say so "
+                + ("when you stop." if checkpoint else "before the hand-over."))
+    return f"Run {command} and do what it prints, before the hand-over."
+
+
+def _breaks_command(plan_file):
+    """How the agent runs check-breaks: by its path beside this script, and
+    the plan's path in quotes. The text printed here names other siblings
+    bare, as `check-redstate`, which the change skill names with their
+    plugin-root path. It does not name this one: only the tests skill does,
+    and that skill may not be loaded at step 8, so a bare name would leave
+    the agent to guess."""
+    folder = Path(__file__).resolve().parent.as_posix()
+    return f'python3 "{folder}/check-breaks.py" "{plan_file}"'
+
+
+def _phase_checkpoint(plan_file, text):
+    """A phase checkpoint: the plan's red pause is `phased` and no
+    verification is saved. The files cannot tell a finished phase from the
+    middle of one, so the break check, which runs once no phase remains, is
+    not asked for there. `next_step` and `--as-built` both ask this."""
+    said = _RED_PAUSE.search(categorical_line(text))
+    verify = _sidecar(plan_file, ".verify.log")
+    return bool(said) and said.group(1).lower() == "phased" and not (
+        os.path.isfile(verify) and os.path.getsize(verify) > 0)
+
+
 def next_step(plan_file):
     """What the files beside a plan show was done, and the first step that
     was not.
@@ -2147,10 +2656,16 @@ def next_step(plan_file):
     else:
         items.append(("release recorded",
                       "yes" if _PAUSE_RELEASE.search(log) else "no", ""))
+    # After the tests are green and before 8.3, and absent from a plan that
+    # neither owes it nor left a file of it.
+    breaks = break_state(plan_file, text)
+    if breaks["present"]:
+        items.append(("break check", breaks["state"], breaks["note"]))
 
     verify = _sidecar(plan_file, ".verify.log")
-    items.append(("verification", "yes" if os.path.isfile(verify)
-                  and os.path.getsize(verify) > 0 else "no", ""))
+    verified = os.path.isfile(verify) and os.path.getsize(verify) > 0
+    checkpoint = _phase_checkpoint(plan_file, text)
+    items.append(("verification", "yes" if verified else "no", ""))
     lane("pins after", ".pinstate-after.log", pins, True)
     items.append(("packet", "yes" if os.path.isfile(
         _sidecar(plan_file, ".packet.md")) else "no", ""))
@@ -2172,7 +2687,15 @@ def next_step(plan_file):
         result["stop"] = "pause"
     elif label in ("pins before", "red state", "pins after") and note == "unverified":
         result["stop"] = "finding"
+    elif label == "break check" and note in _BREAK_FINDINGS:
+        # Before the phase rule: what to do with the file is the human's to
+        # say, at a checkpoint or not.
+        result["stop"] = "finding"
     elif label == "verification" and pause == "phased":
+        result["stop"] = "phase"
+    elif label == "break check" and checkpoint:
+        # The same stretch as the `verification` gap: the files cannot tell a
+        # finished phase from the middle of one, owed break check or not.
         result["stop"] = "phase"
     elif label == "packet" and waits:
         result["stop"] = "hold-out"
@@ -2219,17 +2742,47 @@ def next_step(plan_file):
                f"pause was not printed in this session, print it; then stop for the "
                f"human's release, and record it as `Pause released by: \"<their "
                f"message>\"` in {name}.approval.log.")
-    elif label == "verification" and pause == "skip":
-        nxt = (f"8: implement what the plan approves, then 8.3: run the verification "
-               f"and save it to {name}.verify.log.")
-    elif label == "verification" and pause == "phased":
-        phase = max([int(n) for n in _PHASE_RELEASE.findall(log)] or [1])
-        nxt = (f"8: implement through phase {phase}, the last one released, and stop at "
-               f"its checkpoint (8.7) unless it is already waiting there; when no phase "
-               f"remains, 8.3: run the verification and save it to {name}.verify.log.")
+    elif label == "break check":
+        command = _breaks_command(plan_file)
+        covered = ("The plan's approval covers the tests it calls for: write them without "
+                   "asking again and name them in the as-built block.")
+        if note == "running":
+            # The stop hook appends "Carry on without waiting." to this line,
+            # so it says what to do meanwhile rather than to wait.
+            nxt = (f"8: the break check is still running; {command} --verify says when it has "
+                   f"ended. Run --next again then, and start nothing that builds or tests this "
+                   f"checkout before.")
+        elif note == "a file is still broken":
+            # A plan that does not owe the check is only put back, and so is
+            # one at a phase checkpoint: the check runs once no phase remains.
+            again = breaks["owed"] and not checkpoint
+            nxt = (f"8: an interrupted run of the break check left a file broken. Run "
+                   f"{command} --restore" + (", then the break check again." if again
+                                             else "."))
+        # A finding's instruction comes first and its verdict last, uncut
+        # here: a reader that shortens the line, as the resume note does,
+        # cuts it from its end, and so takes the verdict before the human's
+        # decision.
+        elif note == "a broken file was changed since":
+            nxt = (f"8: a finding for the human: a file the break check left broken was changed "
+                   f"since. Stop and say so. {command} --restore --force writes the original "
+                   f"back over that change; to keep the change, undo the break by hand and "
+                   f"delete the journal. Which of the two is the human's to say. What "
+                   f"check-breaks says: {breaks['verdict']}")
+        elif note == "a journal cannot be used":
+            nxt = (f"8: a finding for the human: the break check cannot use its journal. Stop "
+                   f"and say so. What check-breaks says: {breaks['verdict']}")
+        elif not verified:
+            nxt = (_implement_line(pause, log, name, "the break check, then ")
+                   + f" The break check: once the tests are green, run {command} and do what "
+                   f"it prints. {covered} A run can take ten minutes: give the call that long, "
+                   f"or run it in the background.")
+        else:
+            nxt = (f"8: the break check this plan owes has not finished ({note}). Run {command} "
+                   f"and do what it prints. {covered} If it adds a test, run 8.3 again: the "
+                   f"saved verification does not hold it.")
     elif label == "verification":
-        nxt = (f"8: implement what the human released, then 8.3: run the verification "
-               f"and save it to {name}.verify.log.")
+        nxt = _implement_line(pause, log, name)
     elif label == "pins after" and note == "missing":
         nxt = (f"8.3: re-run the preservation pins and save the run to "
                f"{name}.pinstate-after.log.")
@@ -2424,6 +2977,26 @@ def as_built_lines(plan_file, text, held):
         instance = ("- `CaptureService`: a captured payment records that its remainder was "
                     "released, and a later capture is refused from that record, before its "
                     "amount is looked at.")
+    # The break check's results are the human's to read here, since the tests
+    # it adds were written without asking them again. The exit code does not
+    # change. Under `phased` with no verification saved this is a phase
+    # checkpoint, the test `next_step` uses: the check has not run there, by
+    # design, so neither its results nor its absence is asked about. A
+    # journal is, and results already recorded are.
+    breaks = break_state(plan_file, text)
+    checkpoint = _phase_checkpoint(plan_file, text)
+    left = breaks["note"] in _BREAK_LEFT and breaks["state"] == "no"
+    belongs = []
+    if breaks["recorded"] or (breaks["owed"] and not checkpoint):
+        belongs = ["- The break check: under `How I built it`, one bullet saying how many breaks "
+                   "ran and how many a test noticed, then each test it added and the rule that "
+                   "test now protects. Each break answered as `nothing can notice` is a call: "
+                   "say what was broken and why nothing outside the code can see it."]
+    if breaks["state"] == "no" and (left or (breaks["owed"] and not checkpoint)):
+        lead = ("the break check this plan owes is not finished" if breaks["owed"]
+                else "the break check left work behind")
+        out = [f"check-plan: {lead} ({_break_what(breaks)}). "
+               f"{_break_then(breaks, plan_file, checkpoint)}", ""] + out
     # Each label is followed by an empty line: a numbered list may follow a
     # line of text directly only when it starts at 1, and a later block's
     # calls start at 4.
@@ -2437,6 +3010,7 @@ def as_built_lines(plan_file, text, held):
         "What belongs in the block:",
         "- One bullet per area the work touched since the last block, not one per file. "
         + how + " Do not list the edits: the human reads the diff in their own tool.",
+    ] + belongs + [
         "- A call is a choice the plan did not make and that could have gone another way: a "
         "name, where a piece of logic sits, one shape picked over another, something added "
         "or left out, something no test would notice if it were otherwise. If you cannot "
@@ -2858,10 +3432,12 @@ def main(argv=None):
         # verbatim is indistinguishable from an approval nobody gave. That is not
         # hypothetical: one landed, and the production edit ran on it. 6.3 now
         # prints the options and ends the turn; this catches the label that shows
-        # a selector was used anyway. Only the three labels 6.3 prints, because a
-        # wider set would start judging how enthusiastic a real approval must be,
-        # which this script does not do.
-        _GATE_LABELS = {"approve", "approve with changes", "reject"}
+        # a selector was used anyway. Only the three labels 6.3 prints and the
+        # fourth `--gate` offers for the break check, because a wider set would
+        # start judging how enthusiastic a real approval must be, which this
+        # script does not do.
+        _GATE_LABELS = {"approve", "approve with changes", "reject",
+                        BREAK_ASKED, BREAK_DECLINED}
         said = re.search(r"approved\s+by\s*:\s*(.*?)\s*;\s*plan\s*:", rec, re.I | re.S) \
             or re.search(r"approved\s+by\s*:\s*(.+)", rec, re.I)
         if said is not None:
@@ -2897,6 +3473,8 @@ def main(argv=None):
         # written before this check existed can still pass, but only by saying
         # so in writing - an absent token is a failure, an explicitly waived
         # one is a decision someone recorded.
+        # A record given against a block printed before 0.65.0 carries that
+        # era's token and verifies as it always did; see `gate_token`.
         want_token = gate_token(want)
         tok = re.search(r"gate-token\s*:\s*([0-9a-f]{8}|n/a)\b", rec, re.I)
         if tok is None:
@@ -2910,7 +3488,7 @@ def main(argv=None):
                   "assumed.")
             return 1
         got = tok.group(1).casefold()
-        if got != "n/a" and got != want_token:
+        if got != "n/a" and got not in (want_token, gate_token(want, 1)):
             print(f"check-plan: GATE TOKEN MISMATCH — the record carries {got}, "
                   f"this plan's presentation prints {want_token}. The token is "
                   f"derived from the plan revision, so a stale one means the "
@@ -3511,6 +4089,20 @@ def main(argv=None):
     print(f"check-plan: all mandatory sections present for a {tier} plan "
           f"({len(required)} of {len(REQUIRED)}; presence, not quality — the "
           f"review still owns quality).")
+    # Before approval only. After it, any edit to the plan is an amendment,
+    # and a note inviting one for a line said twice would cost the human a gate.
+    # A run that says the plan is approved has no approval log beside it when
+    # the plan comes from standard input: `--post-approval`, `--approval` with
+    # its record, and CI's `--from-description`.
+    after = approved_rev or approval or post_approval or from_description
+    repeats = [] if after else proceeding_repeats(text)
+    if repeats:
+        print("check-plan: NOTE — items under `Proceeding unless you object` that mostly "
+              "repeat another line the human reads at the same gate. Say each thing "
+              "once: drop the item, or keep only the choice it leaves open, the other "
+              "way and what follows.")
+        for n, item, where, line in repeats:
+            print(f"  item {n}: {_squash(item)[:80]!r} — {where}: {_squash(line)[:80]!r}")
 
     # Last, and only after every check passed: a gate presentation for a plan
     # that does not validate would put a human in front of an approval surface
@@ -3529,7 +4121,8 @@ def main(argv=None):
             # again: six of one change's nine re-presentations were
             # byte-identical to the block before them.
             lines, eligible = delta_presentation(
-                base_text, text, plan_src, tier, base_rev, bool(approved_rev), altitude_lines)
+                base_text, text, plan_src, tier, base_rev, bool(approved_rev), altitude_lines,
+                plan_file)
         else:
             lines = gate_presentation(text, plan_src, tier,
                                       {n for n, _ in required}, altitude_lines, plan_file)
@@ -3580,6 +4173,13 @@ def main(argv=None):
                   "else: a bullet under `Amendments` with `Old:` and `New:` and their words "
                   "quoted, or under `Decisions confirmed in session` for an answered "
                   "question. Run `--gate` again and it prints only what changed.")
+        # The agent offers the fourth choice exactly when the block it copies
+        # names it to the human: read from the block, so the two cannot part.
+        check = break_check(plan_file, text)
+        named = {break_gate_lines(check)[0], break_gate_lines(check, short=True)[0]}
+        offer = break_offer_line(check, log, delta) if named.intersection(lines) else None
+        if offer:
+            print(offer)
     return 0
 
 

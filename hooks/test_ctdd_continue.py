@@ -26,6 +26,7 @@ import json
 import shutil
 import subprocess
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -615,6 +616,166 @@ class SilenceTests(Case):
         before = {f.name: f.read_bytes() for f in folder.iterdir()}
         self.pushed(self.stop(t))
         self.assertEqual(before, {f.name: f.read_bytes() for f in folder.iterdir()})
+
+
+RISKY = F.NEXT_PLAN.replace("Risk: normal ·", "Risk: high-risk ·")
+
+
+class BreakCheckTests(Case):
+    """0.65.0: a plan marked `high-risk` owes the break check between its green
+    tests and 8.3, and the files say `none` there, as they do for the rest of
+    step 8. The hook itself did not change. These show what it does with the
+    two stops the check brings: a break whose right answer the plan does not
+    give, which check-breaks sends to 8.6, and a wait for a run in progress."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            made = subprocess.run(["git", "init", "-q", str(self.p.root)], capture_output=True,
+                                  timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            made = False
+        if not made:
+            self.skipTest("git is not available: check-breaks reads only a work tree")
+
+    def test_an_owed_break_check_is_the_agents_own_step(self):
+        reason = self.pushed(self.stop(self.working("release", RISKY)))
+        self.assertIn(" Next: 8: implement what the human released, then the break check, then "
+                      "8.3: run the verification and save it to orders.verify.log. The break "
+                      "check: once the tests are green, run python3 ", reason)
+        self.assertIn('/check-breaks.py" "docs/plans/orders.md" and do what it prints.', reason)
+
+    def test_a_finding_from_it_stands_the_way_an_8_6_finding_does(self):
+        """8.6 states the finding and offers the candidate fixes as a Decision
+        prompt, and the hook stands on that prompt or on a question, as it
+        does for any 8.6 finding during step 8. The files cannot tell an open
+        break from a finding, so a finding said as a plain report is sent back
+        once, told to ask it as a Decision prompt, and the next stop stands."""
+        decide = ("Break 3 went unnoticed, and the plan does not say which answer is right."
+                  + NL + "**Decision** — what a note of exactly 500 characters gets:"
+                  + NL + "- accepted, as the code does now" + NL + "- refused, as step 2 reads")
+        self.assert_silent(self.stop(self.working("release", RISKY, said=decide),
+                                     last_assistant_message=decide))
+        asking = "Break 3 went unnoticed. Should a note of exactly 500 characters be refused?"
+        self.assert_silent(self.stop(self.working("release", RISKY, said=asking),
+                                     last_assistant_message=asking))
+        plain = "Break 3 went unnoticed, and the plan does not say which answer is right."
+        reason = self.pushed(self.stop(self.working("release", RISKY, said=plain),
+                                       last_assistant_message=plain))
+        self.assertIn("If you do need the human, ask it as a Decision prompt and stop again.",
+                      reason)
+        again = self.p.transcript(R.skill_call(), human(), ran(), agent(plain), feedback(reason),
+                                  ran(), agent(plain))
+        self.assert_silent(self.stop(again, last_assistant_message=plain))
+
+    def test_waiting_for_a_running_break_check_is_never_a_loop(self):
+        """A run holds its lock for as long as it runs; this holds it the way
+        check-breaks does. Run in the background, the wait is the harness's
+        pending task and the stop stands. With nothing pending, the agent is
+        sent back once with the line that says to wait, and its next stop
+        stands: one push per word of the human's, never two."""
+        self.p.plan("orders", "release", RISKY)
+        breaks = R._load("check_breaks_for_the_hook_tests",
+                         HERE.parent / "scripts" / "check-breaks.py")
+        lock = breaks.hold(str(self.p.root / "docs" / "plans" / "orders.breaks.log"))
+        self.addCleanup(lock.close)
+        waiting = "The break check is running."
+        t = self.p.transcript(R.skill_call(), human(), ran(), agent(waiting))
+        self.assert_silent(self.stop(t, last_assistant_message=waiting,
+                                     background_tasks=[{"id": "b1", "type": "shell"}]))
+        reason = self.pushed(self.stop(t, last_assistant_message=waiting))
+        # The hook appends "Carry on without waiting."; the line it follows
+        # says what to do meanwhile, so the two no longer disagree.
+        self.assertIn(" Next: 8: the break check is still running; python3 ", reason)
+        self.assertIn('/check-breaks.py" "docs/plans/orders.md" --verify says when it has ended. '
+                      "Run --next again then, and start nothing that builds or tests this "
+                      "checkout before. Carry on without waiting.", reason)
+        self.assertNotIn("Wait for it", reason)
+        again = self.p.transcript(R.skill_call(), human(), ran(), agent(waiting), feedback(reason),
+                                  ran(), agent(waiting))
+        self.assert_silent(self.stop(again, last_assistant_message=waiting))
+        self.assert_silent(self.stop(t, last_assistant_message=waiting, stop_hook_active=True))
+
+    # A journal as the real check-breaks writes one, for break 1 of
+    # `src/rule.txt`: its shape is that script's own.
+    ORIGINAL, BROKEN = b"limit = 500\n", b"limit = 501\n"
+    CHANGED = b"limit = 501\n# a line someone else wrote meanwhile\n"
+
+    def journal(self, project, held):
+        """Leave the journal of break 1 beside `orders.md`, and the file
+        holding `held`, as a run that ended there would."""
+        breaks = R._load("check_breaks_writes_the_journal",
+                         HERE.parent / "scripts" / "check-breaks.py")
+        (project.root / "src").mkdir(exist_ok=True)
+        (project.root / "src" / "rule.txt").write_bytes(held)
+        breaks.write_journal(
+            str(project.root / "docs" / "plans" / "orders.breaks.journal"),
+            types.SimpleNamespace(rel="src/rule.txt", original=self.ORIGINAL,
+                                  broken=self.BROKEN), 1)
+
+    def test_a_file_left_broken_on_a_plan_that_does_not_owe_it_is_put_back(self):
+        t = self.working("release")
+        self.journal(self.p, self.BROKEN)
+        reason = self.pushed(self.stop(t))
+        self.assertIn('/check-breaks.py" "docs/plans/orders.md" --restore. Carry on without '
+                      "waiting.", reason)
+        self.assertEqual(self.BROKEN, (self.p.root / "src" / "rule.txt").read_bytes())
+
+    def test_a_broken_file_changed_since_stands_for_the_human(self):
+        """Whether to write the original back over the change or keep it is
+        the human's to say, owed check or not, so the stop stands. Both
+        scripts are the real ones. The same journal with the file still
+        broken sends the agent back, so the silence is the verdict the hook
+        read and not a script that did not load."""
+        for text in (RISKY, F.NEXT_PLAN):
+            with self.subTest(owes=text is RISKY):
+                p = self.p if text is RISKY else R.Project(self)
+                subprocess.run(["git", "init", "-q", str(p.root)], capture_output=True,
+                               timeout=30)
+                p.plan("orders", "release", text)
+                t = p.transcript(R.skill_call(), human(), ran(), agent(REPORT))
+                self.journal(p, self.CHANGED)
+                self.assert_silent(self.stop(t, project=p))
+                self.assertEqual(self.CHANGED, (p.root / "src" / "rule.txt").read_bytes())
+                self.journal(p, self.BROKEN)
+                reason = self.pushed(self.stop(t, project=p))
+                self.assertIn('/check-breaks.py" "docs/plans/orders.md" --restore', reason)
+                self.assertEqual(self.BROKEN, (p.root / "src" / "rule.txt").read_bytes())
+
+    def test_a_journal_that_cannot_be_used_stands_for_the_human(self):
+        """A journal no run wrote: nothing can put a file back from it, so
+        the stop stands, where a made-up journal once read as a file still
+        broken and sent the agent to `--restore`."""
+        t = self.working("release")
+        (self.p.root / "docs" / "plans" / "orders.breaks.journal").write_text(
+            "{}" + NL, encoding="utf-8")
+        self.assert_silent(self.stop(t))
+
+    def test_under_a_phased_plan_an_owed_break_check_still_stands(self):
+        self.assert_silent(self.stop(self.working(
+            "release", RISKY.replace("red pause: pause", "red pause: phased"))))
+
+
+class BreakCheckOutsideAWorkTreeTests(Case):
+    """check-breaks refuses outside a work tree. The hook runs check-plan in its
+    own process, so a refusal there must stay a note: the hook still exits 0
+    and says what it would say anywhere else."""
+
+    def test_a_refusal_from_check_breaks_does_not_reach_the_hooks_exit(self):
+        try:
+            inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
+                                    capture_output=True, cwd=str(self.p.root), timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            inside = None
+        if inside is not None and inside.returncode == 0:
+            self.skipTest("the temporary folder lies inside a git work tree")
+        reason = self.pushed(self.stop(self.working("release", RISKY)))
+        self.assertIn(" Next: 8: implement what the human released, then the break check, then "
+                      "8.3:", reason)
+        self.p.plan("orders", "verify", RISKY)
+        t = self.p.transcript(R.skill_call(), human(), ran(), agent(REPORT))
+        reason = self.pushed(self.stop(t))
+        self.assertIn(" Next: 8: the break check this plan owes has not finished (", reason)
 
 
 class TurnTests(unittest.TestCase):

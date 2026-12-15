@@ -71,7 +71,7 @@ Name the plan file `<TICKET>-<kebab-slug>.md`, or `<YYYY-MM-DD>-<kebab-slug>.md`
 
 ## Gate-visible sections
 
-The summary, the `Hold-out` block, `Behavior flow`, `Known gaps`, `Assumptions`, `Uncovered or ambiguous` and `Structure` go to `stdout` in full at step 6.1. After an amendment the checker prints only what changed since the revision last approved.
+The summary, `Proceeding unless you object`, the `Hold-out` block, `Behavior flow`, `Known gaps`, `Assumptions`, `Uncovered or ambiguous` and `Structure` go to `stdout` in full at step 6.1. After an amendment the checker prints only what changed since the revision last approved.
 
 The summary names — one line each, not the sections — every remaining decision the human may refuse: `Business requirement`, `NFR budgets`, `Residual risk`, and an `ADR draft` when one exists. One line, one decision, refusable alone — never lettered groups or paragraphs bundling several. Offer those sections; print them when asked.
 
@@ -157,8 +157,7 @@ BLOCKING — I will not guess
 - What happens to the released authorization remainder? Recommended answer: release it when the original authorization expires.
 
 Proceeding unless you object
-- Reject zero and negative capture amounts.
-- Prevent a second capture of the released remainder.
+1. A partial capture goes through the capture route as it is, with no route of its own. The other way leaves that route's contract untouched and gives clients a second route to call.
 
 Risk level: normal — one service and one additive rule change on a money path.
 

@@ -102,11 +102,13 @@ Hold-out:
 - result: pending
 ```
 
-That's condensed; the real format has a few more required lines. A real plan opens with a title and what will change, in plain words, then lists, numbered, the decisions you can refuse and what only you can do. On a larger change the plan also walks the flow step by step, and under each step that changes the gate shows what the tests covered before and what they newly cover.
+That's condensed; the real format has a few more required lines. A real plan opens with a title and what will change, in plain words, then lists, numbered, the decisions you can refuse and what only you can do. Under them the gate shows the choices the agent will make unless you object. On a larger change the plan also walks the flow step by step, and under each step that changes the gate shows what the tests covered before and what they newly cover.
 
 **You answer the ambiguities and approve.** The gate catches a wrong direction before there's any code to anchor the argument. Two minutes here beats two hours untangling a green-but-wrong implementation later.
 
 **Only then: contract, tests, code.** The contract is applied, the tests are written, and the code is implemented until everything's green. Those new tests *are* the new part of the spec being created; writing them is the act of specifying. When it hands the change over, it says how it built it and lists the choices it made on its own, numbered, so that you can answer by number.
+
+**On a risky change, the tests get tested too.** When the plan is marked `high-risk`, or when you choose it at the gate, the agent does one more thing once the tests are green: it breaks each line of logic it wrote, one at a time, and watches whether a test fails. A break no test notices is a behaviour nothing protects, and it gets a test. You see the count and each added test when the change is handed over.
 
 **Review reads the tests and contract as the spec.** It doesn't only ask "is the code clean?" It asks "do the changed tests and contract encode the right behaviour?" A changed test is a changed requirement, and it gets flagged as one. For money and auth paths, the plan asks a human to write one or two independent hold-out tests straight from the business spec, kept somewhere the agent can't read them, run after the visible suite is green. That's the one guard that still works when the visible tests and the code share the same misunderstanding.
 
