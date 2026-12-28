@@ -325,6 +325,28 @@ class ResumeNoteTests(unittest.TestCase):
             "Read", file_path="docs/plans/orders.packet.md"))
         self.assert_silent(self.p.hook(t))
 
+    def test_a_finished_change_amended_and_approved_again_gets_a_note(self):
+        """The amendment was approved and nothing of it built. Every file of
+        the finished change was still there, so the note stayed silent, right
+        where the work had to go on."""
+        old, t = self.running(upto="packet")
+        self.p.put("orders.packet.md", f"Approved plan: docs/plans/orders.md@{old}" + NL)
+        self.assert_silent(self.p.hook(t))
+        self.p.put("orders.md", F.NextStepTests.AMENDED)
+        gate = subprocess.run([sys.executable, CHECK_PLAN, "docs/plans/orders.md", "--gate"],
+                              cwd=str(self.p.root), env=clean_env(), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=60)
+        new = re.search(r"plan revision ([0-9a-f]{12})", gate.stdout).group(1)
+        tok = re.search(r"Gate token: ([0-9a-f]{8})", gate.stdout).group(1)
+        with open(self.p.root / "docs/plans/orders.approval.log", "a", encoding="utf-8",
+                  newline=NL) as fh:
+            fh.write(f'Approved by: "approve" (typed at the gate); plan: '
+                     f'docs/plans/orders.md@{new}; gate-token: {tok}' + NL)
+        note = self.note(self.p.hook(t))
+        self.assertIn(f"Next: 8: orders.packet.md names revision {old} and not {new}, ", note)
+        self.p.put("orders.packet.md", f"Approved plan: docs/plans/orders.md@{new}" + NL)
+        self.assert_silent(self.p.hook(t))
+
     def test_a_file_whose_name_only_starts_like_a_plan_is_not_that_plan(self):
         self.p.plan("orders", "red")
         self.p.put("orders-draft.txt", "notes" + NL)

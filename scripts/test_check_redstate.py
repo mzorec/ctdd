@@ -222,7 +222,49 @@ class CheckRedstateTests(unittest.TestCase):
         try:
             r = run(log, "--expect-pass", "--test", "Entity_to_dto_projection_is_unchanged")
             self.assertEqual(r.returncode, 1)
-            self.assertIn("the pin is wrong, not the code", r.stdout)
+            flat = " ".join(r.stdout.split())
+            self.assertIn("the pin says something the code never did", flat)
+        finally:
+            os.unlink(log)
+
+    def test_a_pin_the_environment_failed_is_not_called_a_wrong_pin(self):
+        """Four pins failed on a database built from another branch, and the
+        message said the pin was wrong and to fix it first. The runner's own
+        words stand above it, and they decide which of the two is at fault."""
+        log = write("  Failed Orders_are_listed [2 ms]\n"
+                    "  Error Message:\n"
+                    "   DbException : The column `state` does not exist\n")
+        try:
+            r = run(log, "--expect-pass", "--test", "Orders_are_listed")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("  Orders_are_listed \u2014 DbException : The column "
+                          "`state` does not exist", r.stdout.split("\n"))
+            self.assertNotIn("the pin is wrong", r.stdout)
+            flat = " ".join(r.stdout.split())
+            # The same lane reads the run after the change, where a failing pin
+            # is the finding itself and correcting the pin would hide it.
+            self.assertIn(
+                "Read why each failed, above. A failure of the setup or the environment, such as a "
+                "database at another version or a host that did not start, is fixed there and the "
+                "pins run again: the pin may be right. Any other failure, on a run made after the "
+                "change, in a pin that passed before it, means that the change broke something: "
+                "stop and report it, and leave the pin as it is. Before the change it means that "
+                "the pin says something the code never did: correct it in the plan first, or you "
+                "will 'preserve' behavior that was never there.", flat)
+        finally:
+            os.unlink(log)
+
+    def test_the_line_of_names_says_what_it_lists(self):
+        """Read through `tail`, a bare list of names looked like a list of
+        failures."""
+        log = write("  Passed a_pin [2 ms]\n  Failed a_new_one [2 ms]\n")
+        try:
+            r = run(log, "--expect-pass", "--test", "a_pin")
+            self.assertEqual("check-redstate: pins seen passing: a_pin",
+                             r.stdout.split("\n")[0])
+            r = run(log, "--test", "a_new_one")
+            self.assertEqual("check-redstate: new tests seen failing: a_new_one",
+                             r.stdout.split("\n")[0])
         finally:
             os.unlink(log)
 

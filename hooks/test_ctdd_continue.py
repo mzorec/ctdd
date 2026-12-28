@@ -23,6 +23,7 @@ were counted in real transcripts before the hook was rewritten around them.
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -184,6 +185,35 @@ class PushTests(Case):
     def test_during_implementation_after_a_single_pause_was_released(self):
         reason = self.pushed(self.stop(self.working("release")))
         self.assertIn(" Next: 8: implement what the human released, then 8.3:", reason)
+
+    def test_a_change_amended_after_its_packet_waits_at_the_pause_again(self):
+        """The release on record was the finished change's. With the
+        amendment's new test written and failing, the agent stopped for the
+        pause, and the hook would have sent it on to build."""
+        for pause, blocks in (("pause", False), ("phased", False), ("skip", True)):
+            said = "red pause: " + pause
+            for left in (self.p.root / "docs/plans").glob("orders*"):
+                left.unlink()
+            old = self.p.plan("orders", "packet", F.NEXT_PLAN.replace("red pause: pause", said))
+            self.p.put("orders.packet.md", f"Approved plan: docs/plans/orders.md@{old}" + NL)
+            t = self.p.transcript(R.skill_call(), human(), ran(), agent(REPORT))
+            self.assert_silent(self.stop(t))
+            self.p.put("orders.md", F.NextStepTests.AMENDED.replace("red pause: pause", said))
+            gate = subprocess.run([sys.executable, R.CHECK_PLAN, "docs/plans/orders.md", "--gate"],
+                                  cwd=str(self.p.root), env=R.clean_env(), capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(gate.returncode, 0, gate.stdout)
+            new = re.search(r"plan revision ([0-9a-f]{12})", gate.stdout).group(1)
+            tok = re.search(r"Gate token: ([0-9a-f]{8})", gate.stdout).group(1)
+            with open(self.p.root / "docs/plans/orders.approval.log", "a", encoding="utf-8",
+                      newline=NL) as fh:
+                fh.write(f'Approved by: "approve" (typed at the gate); plan: '
+                         f'docs/plans/orders.md@{new}; gate-token: {tok}' + NL)
+            if blocks:
+                self.assertIn(f"orders.packet.md names revision {old} and not {new}",
+                              self.pushed(self.stop(t)))
+            else:
+                self.assert_silent(self.stop(t))
 
     def test_between_the_saved_verification_and_the_packet(self):
         reason = self.pushed(self.stop(self.working("verify")))
@@ -744,13 +774,35 @@ class BreakCheckTests(Case):
         # says what to do meanwhile, so the two no longer disagree.
         self.assertIn(" Next: 8: the break check is still running; python3 ", reason)
         self.assertIn('/check-breaks.py" "docs/plans/orders.md" --verify says when it has ended. '
-                      "Run --next again then, and start nothing that builds or tests this "
-                      "checkout before. Carry on without waiting.", reason)
+                      "Run --next again then. Until it has, start nothing that builds or tests "
+                      "this checkout, and write no file that its `build:` or `test:` commands "
+                      "read. Carry on without waiting.", reason)
         self.assertNotIn("Wait for it", reason)
         again = self.p.transcript(R.skill_call(), human(), ran(), agent(waiting), feedback(reason),
                                   ran(), agent(waiting))
         self.assert_silent(self.stop(again, last_assistant_message=waiting))
         self.assert_silent(self.stop(t, last_assistant_message=waiting, stop_hook_active=True))
+
+    def test_a_finished_change_is_not_reopened_when_its_lines_move_on(self):
+        """The breaks were answered and the packet saved; then the code they
+        broke was not in the checkout any more, as from another branch. The
+        change read as one whose break check has not finished, with the stop
+        `none`, which sends an agent back to work it has handed over."""
+        rev = self.p.plan("orders", "packet", RISKY)
+        breaks = R._load("check_breaks_answered_once",
+                         HERE.parent / "scripts" / "check-breaks.py")
+        listed = ("test: run\n\n## 1. the limit\nfile: src/rule.txt\nas written:\n```\n"
+                  "limit = 500\n```\nbroken:\n```\nlimit = 501\n```\n")
+        self.p.put("orders.breaks.txt", listed)
+        self.p.put("orders.breaks.log", json.dumps(
+            {"n": 1, "entry": breaks.entry_hash(breaks.parse_list(listed)[1][0]),
+             "outcome": "noticed", "by": ["a"]}) + "\n")
+        t = self.p.transcript(R.skill_call(), human(), ran(), agent("Done."))
+        # Until a packet names the revision, the check is unfinished as before.
+        reason = self.pushed(self.stop(t, last_assistant_message="Done."))
+        self.assertIn("the break check this plan owes has not finished", reason)
+        self.p.put("orders.packet.md", f"Approved plan: docs/plans/orders.md@{rev}\n")
+        self.assert_silent(self.stop(t, last_assistant_message="Done."))
 
     # A journal as the real check-breaks writes one, for break 1 of
     # `src/rule.txt`: its shape is that script's own.

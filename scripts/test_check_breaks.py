@@ -457,8 +457,9 @@ class StartTests(Case):
         flat = " ".join(r.stdout.split())
         self.assertIn("A run starts no new break after 8 minutes (`--minutes N` changes that) "
                       "and says which are left: give the call ten minutes, or run it in the "
-                      "background. While it runs a file in the working tree is broken, so "
-                      "start nothing else that builds or tests this checkout until it ends.",
+                      "background. While it runs a file in the working tree is broken: until "
+                      "it ends, start nothing else that builds or tests this checkout, and write "
+                      "no file that the `build:` or `test:` commands read, a new test included.",
                       flat)
         self.assertIn(f"after {CB.DEFAULT_MINUTES:g} minutes", flat,
                       "the instructions name another default than the script's")
@@ -673,6 +674,142 @@ class AnswerTests(Case):
         repo.breaks(header() + QUIET_1.rstrip("\n") + "\nnothing can notice: fifteen chars!!\n")
         self.assertEqual(repo.run("--verify").returncode, 0, "15 characters")
 
+    # A limit nothing tests, which the human read at the gate and approved.
+    GAPS = PLAN + ("\n## Known gaps\n\n- The wording of the refusal is **not pinned** by a test:"
+                   "\n  a copy edit\n  would break it.\n- A second gap.\n\n## Assumptions\n\n"
+                   "- The refusal goes to a person.\n")
+
+    def gap(self, words, plan=None):
+        """A quiet break answered with `known gap: <words>`: the repository, and
+        what a second run printed."""
+        repo = self.repo(plan=self.GAPS if plan is None else plan)
+        repo.breaks(header() + QUIET_1)
+        self.assertEqual(repo.run().returncode, 1)
+        repo.breaks(header() + QUIET_1.rstrip("\n") + f"\nknown gap: {words}\n")
+        return repo, repo.run("--verify")
+
+    def test_a_gap_the_plan_names_answers_a_quiet_break_without_a_test(self):
+        """The human had approved a plan whose known gaps said a limit is not
+        tested. The break check then had a test of it written without asking
+        them, since a test, a hang and `nothing can notice` were its only
+        answers, and the last was not true."""
+        words = "the wording of the refusal is not pinned by a test"
+        repo, r = self.gap(words)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.verdict(r), "check-breaks: 1 break: 1 left to a known gap. "
+                                          "Every break is answered.")
+        self.assertIn(f"         known gap: {words}", r.stdout.split("\n"))
+        runs, lines = repo.runs(), len(repo.record())
+        r = repo.run()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(repo.runs(), runs, "an answered break must not run again")
+        self.assertEqual(len(repo.record()), lines)
+
+    def test_a_gap_is_matched_across_lines_marks_and_letter_case(self):
+        for words in ("NOT pinned by a test: a copy edit would break it.",
+                      "`not pinned by a test: a copy edit`", '"The wording of the refusal"'):
+            with self.subTest(words):
+                self.assertEqual(self.gap(words)[1].returncode, 0)
+
+    def test_words_that_are_not_in_the_known_gaps_do_not_answer(self):
+        """The quote is what ties the answer to something the human approved: a
+        gap the plan does not name, and words from another section, are the
+        agent's own say."""
+        not_there = ("`known gap:` answers this break only with words copied from the plan's "
+                     "`Known gaps`, and these are not in it")
+        for words, plan, said in (
+                ("the wording of the refusal is untested", None, not_there),
+                ("the refusal goes to a person", None, not_there),
+                ("the wording of the refusal is not pinned by a test", PLAN,
+                 "the plan names no known gap, so `known gap:` answers nothing here"),
+                ("none: the caller contract is covered",
+                 PLAN + "\n## Known gaps\n\nnone: the caller contract is covered\n",
+                 "the plan names no known gap, so `known gap:` answers nothing here"),
+                ("none \u2014 the caller contract is covered",
+                 PLAN + "\n**Known gaps:** none \u2014 the caller contract is covered\n",
+                 "the plan names no known gap, so `known gap:` answers nothing here"),
+                # Written after the approval, where the revision does not move.
+                ("the wording of the refusal is not pinned by a test",
+                 PLAN + "\n## Intended change\n\n| File | Intended change |\n\n## Known gaps\n"
+                 "\n- The wording of the refusal is not pinned by a test.\n",
+                 "the plan names no known gap, so `known gap:` answers nothing here"),
+                ("the wording of the refusal is not pinned by a test",
+                 PLAN + "\n```\n## Known gaps\n- The wording of the refusal is not pinned by a "
+                 "test.\n```\n",
+                 "the plan names no known gap, so `known gap:` answers nothing here"),
+                ("a second gap", None,
+                 "`known gap:` needs at least 15 characters of the plan's own words; this does "
+                 "not answer the break")):
+            with self.subTest(words):
+                _repo, r = self.gap(words, plan)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("         " + said, r.stdout.split("\n"))
+                self.assertEqual(self.verdict(r), "check-breaks: 1 break: 1 open (1 quiet). "
+                                                  "Not every break is answered.")
+
+    def test_a_gap_may_open_with_the_word_none(self):
+        """`none: <why>` says there is no gap; `None of the tests ...` is one."""
+        plan = PLAN + "\n## Known gaps\n\n- None of the tests reads the wording of the refusal.\n"
+        self.assertEqual(self.gap("none of the tests reads the wording", plan)[1].returncode, 0)
+
+    def test_what_says_that_there_is_no_gap_is_left_out_of_the_gaps(self):
+        """An entry that says `none` is left out, whatever the words for it and
+        whatever its reason; an entry beside it, or one that opens with the
+        word and goes on to name a gap, is one the human read as a gap."""
+        spec = importlib.util.spec_from_file_location(
+            "check_plan_gaps", str(HERE / "check-plan.py"))
+        plan_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan_module)
+        for said in ("none", "None.", "- none", "**None** - all covered", "`none`", "_none_",
+                     "N/A \u2014 the caller contract is covered", "nothing: all is covered",
+                     "none known \u2014 the caller contract is covered",
+                     "none identified, all is covered", "No known gaps: all is covered",
+                     "(none) \u2014 all is covered", "1. none \u2014 all is covered",
+                     "none (the caller contract is covered)", "none \u2014 the caller contract\n"
+                     "  is covered by the suite", ""):
+            for plan in (f"## Known gaps\n\n{said}\n", f"**Known gaps:** {said}\n"):
+                self.assertIsNone(plan_module.known_gaps(plan), plan)
+        real = "- The wording is not pinned by a test."
+        for opening in ("- none, for the endpoint", "none \u2014 all covered", "None."):
+            kept = plan_module.known_gaps(f"## Known gaps\n\n{opening}\n{real}\n"
+                                          if opening.startswith("-") else
+                                          f"## Known gaps\n\n{opening}\n\n{real}\n")
+            self.assertIn(real, kept)
+            self.assertNotIn(opening, kept)
+        # A paragraph of its own is an entry too, with no bullet to mark it.
+        self.assertIn("The wording is not", plan_module.known_gaps(
+            "## Known gaps\n\nNone.\n\nThe wording is not pinned by a test.\n") or "")
+        for gap in ("None, except that the wording is not pinned by a test.",
+                    "none \u2014 apart from this: the wording is not pinned",
+                    "None, but the wording is not pinned by a test.",
+                    "- `None` (the default of the status) is not covered by a test.",
+                    "- None-default statuses are untested.", "Nothing reads the wording."):
+            self.assertIn(gap, plan_module.known_gaps(f"## Known gaps\n\n{gap}\n") or "", gap)
+
+    def test_a_plan_nobody_can_read_names_no_gap(self):
+        e = CB.parse_list(header() + QUIET_1.rstrip("\n") + "\nknown gap: a gap long enough\n")[1][0]
+        CB.read_gaps([e], os.path.join(tempfile.gettempdir(), "no-such-plan-670.md"))
+        self.assertIsNone(e.gap_words)
+        self.assertIsNone(e.known_gap())
+
+    def test_a_gap_answers_only_a_break_no_test_noticed(self):
+        """A run that failed for a reason nobody read is not a known gap."""
+        repo = self.repo(plan=self.GAPS)
+        repo.breaks(header() + entry(1, "a refund is negative", "    return -amount",
+                                     "    return amount").rstrip("\n")
+                    + "\nknown gap: the wording of the refusal is not pinned by a test\n")
+        r = repo.run()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("1 open (1 unclear)", self.verdict(r))
+
+    def test_a_quiet_break_is_sent_to_the_known_gaps_before_a_test_is_written(self):
+        said = CB.NEEDS["quiet"]
+        gap = ("Where the plan's `Known gaps` already says that this goes untested, the human "
+               "approved it: write no test, and add `known gap: <the words, copied from there>` "
+               "under the break.")
+        self.assertIn(gap, said)
+        self.assertLess(said.index(gap), said.index("a test is missing"))
+
     def test_test_added_stays_open_until_a_run_shows_it_failing(self):
         repo = self.repo()
         repo.breaks(header() + QUIET_1)
@@ -712,10 +849,40 @@ class AnswerTests(Case):
         r = repo.run()
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_an_added_test_the_limit_cut_off_is_told_to_end_by_itself(self):
+        """A test added for a wait with no limit waited past the command's own
+        limit. The run was stopped before the test could fail, and the report
+        said only that it had not been seen failing."""
+        repo = self.repo()
+        slow = entry(1, "the slow path is off", "SLOW = False", "SLOW = True")
+        repo.breaks(header() + slow.rstrip("\n") + "\ntest added: test_it_ends\n")
+        e = CB.parse_list(header() + slow)[1][0]
+        with open(repo.log, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"n": 1, "entry": CB.entry_hash(e), "outcome": "quiet"}) + "\n")
+        r = repo.run(env=clean_env(**{CB.FLOOR_ENV: "1"}))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("added test not seen failing", self.verdict(r))
+        lines = r.stdout.split("\n")
+        at = lines.index("         test added: test_it_ends has not been seen failing under this "
+                         "break")
+        self.assertRegex(lines[at - 1], r"^         `.*` was stopped after \d+s; a hang counts as "
+                                        r"noticed, not as a test that failed$")
+        self.assertEqual("         the run was stopped, so its output does not count: something "
+                         "waits past that limit under this break. Where it is the test, give what "
+                         "it waits for a shorter limit of its own", lines[at + 1])
+        # Not said where the run ended and the test was simply not among those that failed.
+        repo.write("tests/run.py", "import sys\nprint('FAILED tests/t.py::test_small_fee_is_flat "
+                                   "- assert')\nsys.exit('SLOW = True' in "
+                                   "open('src/fee.py').read())\n")
+        r = repo.run()
+        self.assertIn("added test not seen failing", self.verdict(r))
+        self.assertNotIn("the run was stopped, so", r.stdout)
+
     def test_an_answer_line_does_not_change_the_entry_hash(self):
         e1 = CB.parse_list(header() + NOTICED_1)[1][0]
         e2 = CB.parse_list(header() + NOTICED_1.rstrip("\n") +
                            "\nnoticed by: some_test\ntest added: t\n"
+                           "known gap: the words of a gap\n"
                            "nothing can notice: a long enough reason\n")[1][0]
         self.assertEqual(CB.entry_hash(e1), CB.entry_hash(e2))
         e3 = CB.parse_list(header() + NOTICED_1.replace("amount < 0", "amount < 1"))[1][0]
@@ -735,7 +902,7 @@ class RecheckTests(Case):
             r = repo.run(*args)
             self.assertEqual(r.returncode, 1, (args, r.stdout))
             self.assertEqual(self.verdict(r), "check-breaks: 1 break: 1 open (1 invalid). "
-                                              "Not every break is answered.")
+                                              "Not every break is answered. " + CB.MOVED)
             self.assertIn("1. invalid", r.stdout)
             self.assertIn("`as written` is found 0 times in `src/fee.py`", r.stdout)
             self.assertIn("the code changed since this break was answered", r.stdout, args)
@@ -744,6 +911,36 @@ class RecheckTests(Case):
         self.assertEqual([x["outcome"] for x in repo.record()], ["noticed", "invalid"],
                          "the default run chooses it, as it would any open break")
         self.assertEqual(repo.runs(), runs, "an entry that cannot apply runs nothing")
+
+    def test_the_verdict_says_so_only_when_every_open_break_had_an_answer(self):
+        """`check-plan.py --next` reads that sentence: for a change already
+        handed over it means that the code moved on, not that the check is
+        unfinished. One break never answered, or one the list got wrong, and
+        the check is unfinished."""
+        self.assertEqual("The code changed since each open one was answered.", CB.MOVED)
+        refund = entry(2, "small fees are flat", "return 5", "return 6")
+        repo = self.repo()
+        repo.breaks(header() + NOTICED_1 + refund)
+        self.assertEqual(repo.run().returncode, 0)
+        moved = FEE.replace("amount <= 0", "amount < 1")
+        repo.write("src/fee.py", moved)
+        r = repo.run("--verify")
+        self.assertEqual(self.verdict(r), "check-breaks: 2 breaks: 1 noticed, 1 open (1 invalid). "
+                                          "Not every break is answered. " + CB.MOVED)
+        for extra in (entry(3, "never run", "RATE_NOTE", "RATE_NOTE_2"),
+                      entry(3, "never there", "no such text", "nothing")):
+            repo.breaks(header() + NOTICED_1 + refund + extra)
+            self.assertNotIn(CB.MOVED, repo.run("--verify").stdout)
+
+    def test_a_gap_that_answered_reads_as_answered_when_the_code_moves(self):
+        repo = self.repo(plan=AnswerTests.GAPS)
+        repo.breaks(header() + QUIET_1.rstrip("\n")
+                    + "\nknown gap: the wording of the refusal is not pinned by a test\n")
+        self.assertEqual(repo.run().returncode, 0)
+        repo.write("src/fee.py", FEE.replace('"amount must be positive"', '"above zero, please"'))
+        r = repo.run("--verify")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(self.verdict(r).endswith(CB.MOVED), r.stdout)
 
     def test_no_answer_is_shown_under_it_and_a_fault_in_the_entry_is_not_the_code(self):
         repo = self.repo()

@@ -784,7 +784,7 @@ def main(argv=None):
             else:
                 unclear.append(name)
         if not red and not missing and not unclear and not amb and not outside:
-            print(f"check-redstate: {', '.join(ok)}")
+            print(f"check-redstate: pins seen passing: {', '.join(ok)}")
             print(f"check-redstate: all {len(ok)} pin test(s) observed PASSING against the "
                   f"current implementation — preservation baseline captured. Re-run the same "
                   f"tests after the change; they must still pass.")
@@ -801,9 +801,14 @@ def main(argv=None):
                   "project's log separately — a mixed run is not a baseline.")
         if red:
             print(f"  failed against the current implementation ({len(red)}): {', '.join(red)}")
-            print("    A pin that fails before the change does not describe what the code "
-                  "actually does — the pin is wrong, not the code. Fix the pin first, or you "
-                  "will 'preserve' behavior that was never there.")
+            print("    Read why each failed, above. A failure of the setup or the environment, "
+                  "such as a database at another version or a host that did not start, is fixed "
+                  "there and the pins run again: the pin may be right. Any other failure, on a "
+                  "run made after the change, in a pin that passed before it, means that the "
+                  "change broke something: stop and report it, and leave the pin as it is. "
+                  "Before the change it means that the pin says something the code never did: "
+                  "correct it in the plan first, or you will 'preserve' behavior that was never "
+                  "there.")
         if unclear:
             print(f"  mentioned without a pass/fail marker ({len(unclear)}): {', '.join(unclear)}")
             print("    The name appears in the log but no line reports a verdict for it — "
@@ -855,7 +860,7 @@ def main(argv=None):
 
     if not passing and not absent and not outside and not broke:
         if failing:
-            print(f"check-redstate: {', '.join(failing)}")
+            print(f"check-redstate: new tests seen failing: {', '.join(failing)}")
         _reasons(failing)
         if held:
             print(f"check-redstate: {len(held)} test(s) the plan declares constrained by "

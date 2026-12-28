@@ -98,13 +98,16 @@ WRITE_TRIES = 10            # a file held by another program, an indexer or a
 WRITE_PAUSE = 0.3           # scanner, gets about three seconds to come free
 SHORT_HASH = 12
 
-ANSWERED_KINDS = ("noticed", "timed out", "nothing can notice")
+ANSWERED_KINDS = ("noticed", "timed out", "nothing can notice", "known gap")
 OPEN_KINDS = ("quiet", "added test not seen failing", "unclear", "does not build",
               "invalid", "not tried", "not run")
 
 NEEDS = {
     "quiet": (
-        "No test failed. Ask what someone outside the code would see differ: a "
+        "No test failed. Where the plan's `Known gaps` already says that this goes "
+        "untested, the human approved it: write no test, and add `known gap: <the "
+        "words, copied from there>` under the break. Otherwise ask what someone "
+        "outside the code would see differ: a "
         "response, a stored row, a message sent, a line a person reads. If "
         "something would differ, a test is missing: write it through "
         "`ctdd-tests`, in a test file the plan already names, add "
@@ -132,6 +135,11 @@ NEEDS = {
         "Run this without `--verify`: it runs every break that has no answer, "
         "and an entry whose text changed has none."),
 }
+
+# How the verdict ends when every open break had an answer once and its line of
+# code reads differently now. check-plan.py's `--next` reads the sentence: a
+# change already handed over is not opened again by it.
+MOVED = "The code changed since each open one was answered."
 
 ALL_QUIET = ("No break was noticed. Check that the `test:` commands run the tests "
              "this plan names: a filter that matches nothing also exits 0.")
@@ -169,8 +177,9 @@ The file:
 applied to the working tree, the commands run, and the file is put back before the next.
 
 A run starts no new break after 8 minutes (`--minutes N` changes that) and says which are left: give the
-call ten minutes, or run it in the background. While it runs a file in the working tree is broken, so start
-nothing else that builds or tests this checkout until it ends."""
+call ten minutes, or run it in the background. While it runs a file in the working tree is broken: until it
+ends, start nothing else that builds or tests this checkout, and write no file that the `build:` or `test:`
+commands read, a new test included."""
 
 
 class UsageError(Exception):
@@ -296,6 +305,8 @@ class Entry:
         self.added = []
         self.noticed_by = []
         self.nothing = None
+        self.gap = None          # `known gap:` as written in the list
+        self.gap_words = None    # the plan's own `Known gaps`, set by read_gaps
         self.problems = []
 
     def reason(self):
@@ -303,16 +314,45 @@ class Entry:
         text = (self.nothing or "").strip()
         return text if len(text) >= MIN_REASON else None
 
+    def gap_refused(self):
+        """Why `known gap:` does not answer the break: None when it does, or
+        when the entry gives none. The words have to stand in the plan's
+        `Known gaps`: that is what ties the answer to something the human
+        approved, and the plan's revision moves when anyone edits them."""
+        if self.gap is None:
+            return None
+        said = _plain(self.gap)
+        if len(said) < MIN_REASON:
+            return (f"`known gap:` needs at least {MIN_REASON} characters of the plan's own "
+                    f"words; this does not answer the break")
+        if self.gap_words is None:
+            return "the plan names no known gap, so `known gap:` answers nothing here"
+        if said not in self.gap_words:
+            return ("`known gap:` answers this break only with words copied from the plan's "
+                    "`Known gaps`, and these are not in it")
+        return None
+
+    def known_gap(self):
+        """The `known gap:` words when they answer the break."""
+        return self.gap if self.gap is not None and self.gap_refused() is None else None
+
 
 _HEADER_RX = re.compile(r"^(test|build|shell)[ \t]*:[ \t]*(.*?)[ \t]*$", re.I)
 _ENTRY_RX = re.compile(r"^##[ \t]+(\d+)\.[ \t]+(\S.*?)[ \t]*$")
 _FENCE_RX = re.compile(r"^ {0,3}(`{3,})[ \t]*([^`\s]*)[ \t]*$")
 _FIELD_RX = re.compile(r"^[ \t]*(file|as written|broken|test added|noticed by"
-                       r"|nothing can notice)[ \t]*:[ \t]*(.*?)[ \t]*$", re.I)
+                       r"|nothing can notice|known gap)[ \t]*:[ \t]*(.*?)[ \t]*$", re.I)
 
 
 def _unquote(value):
     return value.strip().strip("`").strip()
+
+
+def _plain(text):
+    """Words as they compare with the plan's: no markdown marks, one space
+    between words, no quotes or full stop around them, any letter case."""
+    words = " ".join(re.sub(r"[*_`]", "", text).split())
+    return words.strip("\"'\u201c\u201d\u2018\u2019. ").casefold()
 
 
 def _decode_list(raw):
@@ -417,6 +457,8 @@ def parse_list(text):
         elif key == "noticed by":
             if _unquote(value):
                 cur.noticed_by.append(_unquote(value))
+        elif key == "known gap":
+            cur.gap = value
         else:
             cur.nothing = value
         i += 1
@@ -428,6 +470,22 @@ def parse_list(text):
             raise ListError(f"line {header[key][1][1]}: a second `{key}:` line; "
                             f"the list takes one")
     return header, entries
+
+
+def read_gaps(entries, plan):
+    """Give each entry with a `known gap:` line the plan's own `Known gaps`.
+    The plan is read by check-plan.py, which knows where a section ends, and
+    only when an entry asks: loading that script takes a moment."""
+    asked = [e for e in entries if e.gap is not None]
+    if not asked:
+        return
+    path = Path(__file__).resolve().parent / "check-plan.py"
+    spec = importlib.util.spec_from_file_location("check_plan_for_breaks", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    held = mod.known_gaps(mod.strip_fences(mod._slurp(plan) or ""))
+    for e in asked:
+        e.gap_words = None if held is None else _plain(held)
 
 
 def entry_hash(e):
@@ -849,7 +907,10 @@ def status(e, digest, record):
          earlier line with this hash was `quiet`: the break was never
          unnoticed, so the added test is not what answers it;
       d. the outcome is `quiet` and the entry gives a `nothing can notice:`
-         reason of at least 15 characters. That needs no new run.
+         reason of at least 15 characters. That needs no new run;
+      e. the outcome is `quiet` and the entry gives a `known gap:` whose words,
+         at least 15 characters of them, stand in the plan's `Known gaps`: the
+         human approved that this goes untested. That needs no new run either.
     """
     idx = None
     for i, r in enumerate(record):
@@ -865,6 +926,8 @@ def status(e, digest, record):
     if outcome == "quiet":
         if e.reason():
             return True, "nothing can notice", latest, f"nothing can notice: {e.reason()}"
+        if e.known_gap():
+            return True, "known gap", latest, f"known gap: {e.known_gap()}"
         return False, "quiet", latest, None
     if outcome in ("noticed", "timed out"):
         if not e.added:
@@ -1190,7 +1253,7 @@ def _plural(count, word):
 def report(entries, record, root, not_tried, ran):
     """(exit code, lines): one line per break, what each open kind needs, and
     the verdict line last."""
-    lines, kinds, open_by_kind = [], [], {}
+    lines, kinds, open_by_kind, still = [], [], {}, 0
     for e in entries:
         digest = entry_hash(e)
         reason, changed = None, False
@@ -1206,6 +1269,7 @@ def report(entries, record, root, not_tried, ran):
         kinds.append((answered, kind))
         if not answered:
             open_by_kind.setdefault(kind, []).append(e.n)
+            still += not changed
         current = latest if latest is not None and latest.get("entry") == digest else None
         shown = kind
         if current is not None and kind not in ("not tried", "invalid", "not run"):
@@ -1229,9 +1293,15 @@ def report(entries, record, root, not_tried, ran):
         if kind == "added test not seen failing":
             lines.append(f"         test added: {', '.join(e.added)} has not been seen "
                          f"failing under this break")
+            if shown == "timed out":
+                lines.append("         the run was stopped, so its output does not count: "
+                             "something waits past that limit under this break. Where it is the "
+                             "test, give what it waits for a shorter limit of its own")
         if e.nothing is not None and not e.reason() and not answered:
             lines.append(f"         `nothing can notice:` needs a reason of at least "
                          f"{MIN_REASON} characters; this one does not answer the break")
+        if e.gap_refused() and not answered:
+            lines.append(f"         {e.gap_refused()}")
         if current is not None and kind in ("unclear", "does not build"):
             tail = current.get("tail") or []
             if kind == "does not build":
@@ -1254,6 +1324,7 @@ def report(entries, record, root, not_tried, ran):
     noticed = sum(1 for a, k in kinds if a and k == "noticed")
     timed = sum(1 for a, k in kinds if a and k == "timed out")
     nothing = sum(1 for a, k in kinds if a and k == "nothing can notice")
+    gaps = sum(1 for a, k in kinds if a and k == "known gap")
     opened = sum(1 for a, _k in kinds if not a)
     parts = []
     if noticed:
@@ -1262,11 +1333,15 @@ def report(entries, record, root, not_tried, ran):
         parts.append(f"{timed} timed out")
     if nothing:
         parts.append(f"{nothing} answered as nothing can notice")
+    if gaps:
+        parts.append(f"{gaps} left to a known gap")
     if opened:
         detail = ", ".join(f"{len(open_by_kind[k])} {k}" for k in OPEN_KINDS
                            if k in open_by_kind)
         parts.append(f"{opened} open ({detail})")
     end = "Not every break is answered." if opened else "Every break is answered."
+    if opened and not still:
+        end += " " + MOVED
     lines.append(f"check-breaks: {_plural(total, 'break')}: {', '.join(parts)}. {end}")
     return (1 if opened else 0), lines
 
@@ -1433,6 +1508,7 @@ def _go(o, plan, root, list_path, log_path, journal, started):
     shell = None
     try:
         header, entries = parse_list(_decode_list(raw))
+        read_gaps(entries, plan)
         if not o.verify:
             # `--verify` runs no command, so it looks for no shell: a hook's
             # environment may differ from the agent's, and a finished check

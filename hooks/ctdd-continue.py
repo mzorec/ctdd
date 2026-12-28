@@ -32,7 +32,9 @@ and never answers a question.
 
 Under a phased plan it is silent from the release of the pause to the saved
 verification, because the files cannot tell a finished phase from the middle
-of one.
+of one. It is silent as well about a change amended after its packet was
+saved, unless its plan skips the red pause: the release on record is the
+finished change's.
 
 0.61.0 blocked after any turn that had done work. An independent review the
 day it shipped showed what that meant: told "commit and stop there for

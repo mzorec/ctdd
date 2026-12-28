@@ -115,7 +115,7 @@ Seven pieces are actually deterministic:
 - **`check-spec-surface.py`**, lists exactly which tests, contracts, and ADRs a diff touches, including the renames and deletions the hook can't see;
 - **`gen-authz-matrix.py`**, derives an authorization matrix from the OpenAPI contract, and with `--check`, fails CI when a new endpoint ships without its rows;
 - **`check-redstate.py`**, verifies from a captured test run that new tests were seen failing before implementation (or with `--expect-pass`, that preservation tests were seen passing);
-- **`check-breaks.py`**, on a risky change or when the human asks at the gate, breaks each line the change wrote, one at a time, and records which tests notice; a break none notices gets a test;
+- **`check-breaks.py`**, on a risky change or when the human asks at the gate, breaks each line the change wrote, one at a time, and records which tests notice; a break none notices gets a test, unless the plan's `Known gaps` already says that it goes untested;
 - **the test suites** that pin all of the above.
 
 The only genuinely *blocking* gate in the whole workflow is Claude Code's plan mode, and that's provided by the host, not this plugin.
@@ -188,7 +188,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check-plan.py" docs/plans/<name>.md --nex
 
 It prints one `Evidence:` line and one `Next:` line, read from the plan, its approval log and the files steps 7 to 9 save beside it: the pin and red-state logs, the pre-implementation diff, `## Intended change`, the release of the pause and of each phase that the agent records in the approval log, the verification, the pins re-run after the change, and the review packet. It runs no test and writes nothing. Step 8 is entered on what it says.
 
-A release line quotes the human's message as the agent wrote it down, so `--next` reports a release as recorded, not as verified, the same trust an approval record carries.
+A release line quotes the human's message as the agent wrote it down, so `--next` reports a release as recorded, not as verified, the same trust an approval record carries. It says the same of the verification log: the tick means the file is there, and the line adds that nobody read it. A packet that names an earlier approved revision than the plan's is not the hand-over of the plan as it stands, so a finished change whose amendment was approved reads as open again.
 
 What was checked and what was not: the hook was run by Claude Code itself after a real `/compact` and after a real resume, on one CLI version on Windows with Git Bash. It has not been run on Linux or macOS, or on a Windows machine without Git Bash, where the command's shell syntax would not parse.
 

@@ -1540,25 +1540,31 @@ def plan_cases(text):
     return out
 
 
-def _case(case):
+def _case(case, pad="   "):
     _lane, name, covers, _flow = case
     if covers:
-        return "   - " + covers[:1].upper() + covers[1:]
-    return f"   - `{name}` (no `covers:` line)"
+        return pad + "- " + covers[:1].upper() + covers[1:]
+    return f"{pad}- `{name}` (no `covers:` line)"
 
 
-def _groups(cases, nothing):
-    """What the pins cover and what the new tests cover. An empty group is
-    left out; with `nothing`, an empty new group says so instead."""
+def _groups(cases, nothing, pad="   "):
+    """What the pins cover and what the new tests cover, each label under an
+    empty line. An empty group is left out; with `nothing`, an empty new group
+    says so instead.
+
+    The empty line is what keeps the two groups apart once the block is pasted
+    into a reply and shown as markdown. There a line straight under a bullet
+    belongs to that bullet, so `Newly covered:` read as the end of the last old
+    case and the new cases joined the list of what was covered before."""
     before = [c for c in cases if c[0] == "preservation"]
     new = [c for c in cases if c[0] == "new-behavior"]
     out = []
     if before:
-        out += ["   Covered before:"] + [_case(c) for c in before]
+        out += ["", pad + "Covered before:"] + [_case(c, pad) for c in before]
     if new:
-        out += ["   Newly covered:"] + [_case(c) for c in new]
+        out += ["", pad + "Newly covered:"] + [_case(c, pad) for c in new]
     elif nothing:
-        out.append("   " + CASES_NOTHING_NEW)
+        out += ["", pad + CASES_NOTHING_NEW]
     return out
 
 
@@ -1671,9 +1677,11 @@ def _step_lines(flow, placed, every):
     and [(step, how many pins name it)] for each step marked unchanged that
     no new test names, which only `every` prints. No new test is expected
     under a step marked unchanged, so only a step that changes says that no
-    new test names it."""
+    new test names it. A step's cases are indented to its text, one more
+    under `10.` than under `2.`: indented less, they end the numbered list."""
     out, quiet = [CASES_HEAD, ""], []
     for item in flow["items"]:
+        pad = " " * (len(item["step"] or "") + 2)
         if item["step"] is None:
             out += item["lines"]
         elif item["mark"] == "removed":
@@ -1681,10 +1689,10 @@ def _step_lines(flow, placed, every):
         elif item["mark"] == "unchanged" and not every and not _new(placed[item["step"]]):
             quiet.append((item["step"], len(placed[item["step"]])))
         elif item["mark"] == "unchanged":
-            out += (item["lines"] + (_groups(placed[item["step"]], nothing=False)
-                                     or ["   " + CASES_NO_TEST]) + [""])
+            out += (item["lines"] + (_groups(placed[item["step"]], nothing=False, pad=pad)
+                                     or ["", pad + CASES_NO_TEST]) + [""])
         else:
-            out += item["lines"] + _groups(placed[item["step"]], nothing=True) + [""]
+            out += item["lines"] + _groups(placed[item["step"]], nothing=True, pad=pad) + [""]
     return out, quiet
 
 
@@ -1732,10 +1740,9 @@ def gate_flow_lines(cases, flow, plan_path):
         after = _paragraph(after, tail)
     if adjacent:
         k = len(adjacent)
-        after.append(f"Beside the flow, {k} test{'' if k == 1 else 's'} "
-                     f"cover{'s' if k == 1 else ''} the unchanged adjacent paths.")
-        if _new(adjacent):
-            after += ["   Newly covered:"] + [_case(c) for c in _new(adjacent)]
+        after = _paragraph(after, [f"Beside the flow, {k} test{'' if k == 1 else 's'} "
+                                   f"cover{'s' if k == 1 else ''} the unchanged adjacent "
+                                   f"paths."] + _groups(_new(adjacent), nothing=False))
     if after:
         out = _paragraph(out, after)
     if loose:
@@ -2316,15 +2323,20 @@ _PHASE_RELEASE = re.compile(r"(?im)^[ \t]*phase\s+(\d+)\s+released\s+by\s*:")
 # other value of the first gap is the agent's own next step, and that is what
 # the stop hook reads before it sends an agent back to work.
 #   gate      no approval record, a stale one, or a plan that fails its checks
-#   pause     the red pause is not `skip` and its release is not recorded
-#   phase     `phased`, the pause released, verification not saved: the files
-#             cannot tell a finished phase from the middle of one
+#   pause     the red pause is not `skip` and its release is not recorded, or
+#             the plan was amended after its packet: the release on record is
+#             the finished change's, and nothing says whether the amendment's
+#             own pause has come
+#   phase     `phased`, the pause released, verification not saved, or the
+#             plan amended after its packet: the files cannot tell a finished
+#             phase from the middle of one
 #   finding   a saved pin or red-state log does not verify: a pin that fails
 #             before the change, a new test that passes before any code, a
 #             pin the change broke. The step says to stop and report it.
 #   hold-out  everything through the pins is saved, and a required hold-out
 #             still waits for its result, or failed
-#   done      the packet is saved, which is the hand-over
+#   done      the packet is saved, which is the hand-over, and it does not
+#             name an earlier approved revision than the plan's
 #   none      anything else
 # 0.61.0 had no `finding`: a log that did not verify read as `none`, beside a
 # `Next:` line telling the agent to stop, and the hook would have sent an
@@ -2368,11 +2380,15 @@ BREAK_ASKED = "approve, with the break check"
 BREAK_DECLINED = "approve, without the break check"
 _BREAK_WHAT = ("Once the tests are green, each line of logic the change wrote is broken once to "
                "see whether a test notices. A break no test notices gets a test, written without "
-               "asking you again and shown in the as-built block. In a trial this added about a "
-               "sixth to the agent's working time.")
+               "asking you again and shown in the as-built block, unless the plan's `Known gaps` "
+               "already says that it goes untested. In a trial this added about a sixth to the "
+               "agent's working time.")
 # `check-breaks.py --verify` ends on one verdict line; these are the ones a
 # note names. Any other verdict is quoted as it stands.
 _BREAK_NO_LIST = "check-breaks: no list of breaks yet."
+# How the verdict ends when every open break had an answer and only the code
+# has changed since: `MOVED` in check-breaks.
+_BREAK_MOVED = "The code changed since each open one was answered."
 _BREAK_NOTES = (("a run of this plan's breaks is in progress", "running"),
                 ("a file is still broken", "a file is still broken"),
                 ("a file left broken was changed since", "a broken file was changed since"),
@@ -2643,6 +2659,58 @@ def _phase_checkpoint(plan_file, text):
         os.path.isfile(verify) and os.path.getsize(verify) > 0)
 
 
+# An entry that says there is no gap: `none` or a like word, alone, with its
+# reason after a mark or in brackets. `None of the tests ...` and `None-default
+# statuses ...` are gaps like any other, and so is a `none` with an exception.
+_NO_GAP = re.compile(
+    r"[\s*_:>-]*(?:\d+[.)]\s+)?[(*_`]*"
+    r"(?:(?:none|nothing|n/?a)(?: known| identified)?|no(?: known)? gaps?)"
+    r"[*_`)]*\s*(?:$|[—–:;,.]|-\s|\([^()]*\)[\s.]*$)", re.I)
+_BUT_A_GAP = re.compile(
+    r"\b(?:except|excepting|apart from|aside from|other than|besides|beyond|but|however)\b", re.I)
+
+
+def known_gaps(text):
+    """The words under the plan's `Known gaps`, or None when it names none.
+    `check-breaks.py` reads them: an untested point the human approved there
+    answers a break no test notices. An entry that says `none`, with its
+    reason or without, names no such point and is left out; the entries beside
+    it stay. What was written after the approval, under `## Intended change`,
+    is not read."""
+    lines, bounds = _section_bounds(_untailed(text))
+    if "known gaps" not in bounds:
+        return None
+    start, end = bounds["known gaps"]
+    label = re.match(dict(REQUIRED)["known gaps"], lines[start], re.I)
+    entries, apart = [], True
+    for line in [lines[start][label.end():]] + lines[start + 1:end]:
+        if apart or _ITEM.match(line):
+            entries.append(line)
+        else:
+            entries[-1] += chr(10) + line
+        apart = not line.strip()
+    said = chr(10).join(e for e in entries if not _NO_GAP.match(e) or _BUT_A_GAP.search(e))
+    return said if re.search(r"\w", said) else None
+
+
+def packet_revision(plan_file):
+    """The revision the saved packet hands over: of those the approval log
+    approved, the last one the packet names; "" for a packet that names none
+    of them, or cannot be read; None with no packet.
+
+    A packet quotes the approval it was built on, so one that names an
+    approved revision and not the plan's own was saved before the plan was
+    amended. Only revisions the log carries are looked for: a packet that
+    names none of them says nothing, and reads as the hand-over it always
+    was."""
+    path = _sidecar(plan_file, ".packet.md")
+    if not os.path.isfile(path):
+        return None
+    held = _slurp(path) or ""
+    return next((rev for _at, _rec, rev, _tok in reversed(_approval_records(plan_file))
+                 if rev and rev in held), "")
+
+
 def next_step(plan_file):
     """What the files beside a plan show was done, and the first step that
     was not.
@@ -2735,16 +2803,27 @@ def next_step(plan_file):
     # After the tests are green and before 8.3, and absent from a plan that
     # neither owes it nor left a file of it.
     breaks = break_state(plan_file, text)
+    handed = packet_revision(plan_file)
+    # An amendment approved after the packet was saved: what it changes may
+    # not be built, whatever the files of the finished change show.
+    amended = bool(handed) and handed != revision
+    # A change handed over at this revision answered its breaks. The code they
+    # broke reads differently from another branch, or after later work, and
+    # that does not open the change again. Nothing here says whether it moved
+    # before the hand-over or after it, so the line says what is owed if it was
+    # before; `--as-built`, printed at the hand-over, still calls it unfinished.
+    moved = (breaks["state"] == "no" and handed == revision
+             and breaks["verdict"].endswith(_BREAK_MOVED))
     if breaks["present"]:
-        items.append(("break check", breaks["state"], breaks["note"]))
+        items.append(("break check", "yes" if moved else breaks["state"], breaks["note"]))
 
     verify = _sidecar(plan_file, ".verify.log")
     verified = os.path.isfile(verify) and os.path.getsize(verify) > 0
     checkpoint = _phase_checkpoint(plan_file, text)
     items.append(("verification", "yes" if verified else "no", ""))
     lane("pins after", ".pinstate-after.log", pins, True)
-    items.append(("packet", "yes" if os.path.isfile(
-        _sidecar(plan_file, ".packet.md")) else "no", ""))
+    items.append(("packet", "no" if handed is None or amended else "yes",
+                  f"names revision {handed}" if amended else ""))
 
     first = next((n for n, item in enumerate(items) if item[1] == "no"), None)
     result = {"plan": plan_file, "revision": revision, "approved": approved,
@@ -2753,9 +2832,17 @@ def next_step(plan_file):
                                            and approval[0] == "no") else 0}
     if first is None:
         result["stop"] = "done"
-        result["next"] = "done: every step left its evidence, the packet included."
+        result["next"] = "done: every step left its evidence, the packet included." + (
+            f" The code the breaks were made in has changed since they were answered. If that was "
+            f"before the hand-over, run the break check again: {_breaks_command(plan_file)}."
+            if moved else "")
         return result
     label, _state, note = items[first]
+    if amended and (label == "verification" or (label == "pins after" and note == "missing")
+                    or (label == "break check" and note not in _BREAK_LEFT)):
+        # The amendment comes before what else the finished change lacks: its
+        # lines have no break in the list yet, and 8.3 has not run on them.
+        label = "packet"
     waits = holdout_owed(text)
     if label in ("plan", "approval"):
         result["stop"] = "gate"
@@ -2777,6 +2864,11 @@ def next_step(plan_file):
         result["stop"] = "hold-out"
     else:
         result["stop"] = "none"
+    if amended and pause != "skip" and result["stop"] == "none":
+        # The release and the verification on record are the finished change's.
+        # They say nothing of the amendment's own pause or of its phases, so
+        # an agent that stopped may be waiting at one.
+        result["stop"] = "phase" if pause == "phased" else "pause"
     later = [l for l, state, _n in items[first + 1:] if state == "yes"]
     if label == "plan":
         nxt = "5.4: fix the plan and re-run check-plan until it exits 0." \
@@ -2826,8 +2918,9 @@ def next_step(plan_file):
             # The stop hook appends "Carry on without waiting." to this line,
             # so it says what to do meanwhile rather than to wait.
             nxt = (f"8: the break check is still running; {command} --verify says when it has "
-                   f"ended. Run --next again then, and start nothing that builds or tests this "
-                   f"checkout before.")
+                   f"ended. Run --next again then. Until it has, start nothing that builds or "
+                   f"tests this checkout, and write no file that its `build:` or `test:` "
+                   f"commands read.")
         elif note == "a file is still broken":
             # A plan that does not owe the check is only put back, and so is
             # one at a phase checkpoint: the check runs once no phase remains.
@@ -2878,9 +2971,29 @@ def next_step(plan_file):
         else:
             nxt = ("9: " + packet + " 9.1 owes no stop: the plan requires no hold-out, "
                    "or its result is already recorded.")
-    if later:
+        if amended:
+            # The files cannot tell whether the amendment is built, so the
+            # line says what is owed and leaves what is done to its reader.
+            work = ("A test it adds, or whose expectation it changes, comes first: 7.5–7.11"
+                    + ("." if pause == "skip" else ", then stop at the 7.12 pause again."))
+            if pause == "phased":
+                work += (" Each checkpoint (8.7) the human has not released is a stop as well.")
+            if breaks["owed"]:
+                work += (f" Before 8.3, list a break for each line of logic it writes, run "
+                         f"{_breaks_command(plan_file)} and do what it prints.")
+            nxt = (f"8: {name}.packet.md names revision {handed} and not {revision}, the one now "
+                   f"approved. Unless it is done already, build what the amendment changes and run "
+                   f"8.3 again. {work} Then {nxt} The new packet names {revision}.")
+    if later and not amended:
         nxt += (" Out of order: " + ", ".join(later)
                 + (" is" if len(later) == 1 else " are") + " already there.")
+    if amended and result["stop"] == "finding" and label != "break check":
+        nxt += (f" The plan was amended after its packet was saved, and this log may be older than "
+                f"revision {revision}: where it holds no run of a "
+                + ("pin the amendment adds, build the amendment first and run 8.3 again."
+                   if label == "pins after" else
+                   "test the amendment adds, write that test, run it alone before building and "
+                   "add the run to the log, keeping what it holds."))
     result["next"] = nxt
     return result
 
@@ -2893,6 +3006,12 @@ def next_lines(result):
         if label == "approval" and state == "yes":
             cell += f" {note}"
         elif label == "approval" and note != "no record":
+            cell += f" ({note})"
+        elif label == "verification" and state == "yes":
+            # The other ticks come from a check of the log. Nobody read this
+            # one: a build that failed ticks as well.
+            cell += " (saved, not read)"
+        elif label == "packet" and note:
             cell += f" ({note})"
         cells.append(cell)
     return ["Evidence: " + " · ".join(cells), "Next: " + result["next"]]
@@ -3066,7 +3185,8 @@ def as_built_lines(plan_file, text, held):
     if breaks["recorded"] or (breaks["owed"] and not checkpoint):
         belongs = ["- The break check: under `How I built it`, one bullet saying how many breaks "
                    "ran and how many a test noticed, then each test it added and the rule that "
-                   "test now protects. Each break answered as `nothing can notice` is a call: "
+                   "test now protects, and each break left to one of the plan's known gaps, with "
+                   "that gap. Each break answered as `nothing can notice` is a call: "
                    "say what was broken and why nothing outside the code can see it."]
     if breaks["state"] == "no" and (left or (breaks["owed"] and not checkpoint)):
         lead = ("the break check this plan owes is not finished" if breaks["owed"]
@@ -3959,6 +4079,9 @@ def main(argv=None):
                 print(f"  {owner} — turns green: {clause}"
                       + (f"   [wildcard: {', '.join(wild)}]" if wild
                          else "   [no test named]"))
+            if any(not wild for _owner, _clause, wild in vague):
+                print("A slice that turns no test green, such as wiring or a schema change, "
+                      "leaves the `turns green:` clause out.")
             print("Altitude follows ownership. A slice that names, exactly, the tests "
                   "it turns green is the plan deciding which layer owns each "
                   "behaviour; a wildcard defers that decision to implementation, "
