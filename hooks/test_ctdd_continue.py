@@ -223,6 +223,62 @@ class PushTests(Case):
                                   R.tool_call(tool, file_path="src/a.cs"), agent(REPORT))
             self.assert_silent(self.stop(t))
 
+    def test_a_spec_named_after_the_plan_does_not_take_its_place(self):
+        """The resume hook's plan list is this hook's too. A spec named last was
+        read as the plan: its lint fails, so the agent was sent to fix a spec.
+        Named last, a file of no plan now leaves the stop standing, as 0.66.1
+        did, whatever its name: the first build of 0.66.2 sent the agent back
+        to the plan here."""
+        self.p.plan("orders", "pins")
+        self.p.put("orders.spec.md", R.SPEC)
+        t = self.p.transcript(R.skill_call(), human(), ran(),
+                              R.tool_call("Read", file_path="docs/plans/orders.spec.md"),
+                              agent(REPORT))
+        self.assert_silent(self.stop(t))
+
+    def test_new_work_written_in_the_plan_folder_is_not_sent_back(self):
+        """Found by the cold read of 0.66.2. The human gave other work with a
+        word the hook takes for a go-ahead, and the agent wrote its file in the
+        plan folder: a spec, or a trivial declaration. 0.66.1 let the stop
+        stand, since it took that file for the plan; read past it to the plan
+        in flight, the hook would send the agent back to a change the human
+        had left."""
+        self.p.plan("orders", "pins")
+        for said, name, text in (
+                ("ok, now write the refunds spec", "refunds-design.md", R.SPEC),
+                ("ok, now write the refunds spec", "refunds-design.md",
+                 "Follows docs/plans/orders.md." + R.NL + R.SPEC),
+                ("ok, now draft orders.v2", "orders.v2.md", R.SPEC),
+                ("ok, fix the log typo", "log-typo.md",
+                 "Risk: trivial \u2014 one word in a log message, no behavior changes." + R.NL)):
+            self.p.put(name, text)
+            t = self.p.transcript(R.skill_call(), human(), ran(), human(said),
+                                  R.tool_call("Write", file_path="docs/plans/" + name,
+                                              content=text),
+                                  agent(REPORT))
+            self.assert_silent(self.stop(t))
+            together = [{"type": "assistant", "message": {"id": "msg_66", "role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_6" + str(i), "name": tool, "input": inputs}]}}
+                for i, (tool, inputs) in enumerate((
+                    ("Write", {"file_path": "docs/plans/" + name, "content": text}),
+                    ("Read", {"file_path": "docs/plans/orders.md"})))]
+            t = self.p.transcript(R.skill_call(), human(), ran(), human(said), *together,
+                                  agent(REPORT))
+            self.assert_silent(self.stop(t))
+
+
+class UnreadableFileTests(Case):
+    def test_a_file_in_the_plan_folder_that_cannot_be_read_leaves_the_stop(self):
+        """Found by the third cold read of 0.66.2. A folder named like a `.md`
+        file fell out of both of the resume hook's lists, so naming it last,
+        after the human gave other work, sent the agent back to the plan."""
+        self.p.plan("orders", "pins")
+        (self.p.root / self.p.plan_dir / "refunds-design.md").mkdir()
+        t = self.p.transcript(R.skill_call(), human(), ran(), human("ok, now write the refunds spec"),
+                              R.tool_call(command="ls docs/plans/refunds-design.md"),
+                              agent(REPORT))
+        self.assert_silent(self.stop(t))
+
 
 class GoAheadTests(Case):
     """The human's last word decides. A go-ahead is the only one that lets the

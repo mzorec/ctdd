@@ -1844,6 +1844,9 @@ class CrossSkillAgreementTests(unittest.TestCase):
     # displacement taken: the Gate presentation row no longer asks the agent
     # to list, after the block, the refusable decisions the block has printed
     # since 0.64.0 (-48 on the body). The route goes from 52,962 to 53,031.
+    # 0.66.1 takes it to 53,009: step 6 of worked-change.md, on the owner's
+    # word the same day, names the block `--gate` prints instead of listing
+    # its parts.
     MAX_PLAN_GATED_METHODOLOGY_CHARS = 53050
     """ctdd-tests keeps craft work (de-flaking, altitude, renaming) out of the
     plan gate, while every consumer of the diff — this script, the hook, and
@@ -2269,6 +2272,26 @@ class CrossSkillAgreementTests(unittest.TestCase):
             self.assertEqual(css.classify(path), "contract", path)
         for path in ("src/Handler.cs", "docs/schemas-guide.md", "README.md"):
             self.assertIsNone(css.classify(path), path)
+
+    def test_is_test_answers_as_classify_does_and_never_looks_for_adrs(self):
+        """check-plan asks of every file in a repository whether it is a test,
+        for a preservation pin it has not found yet. Through classify(), each
+        file that was neither contract nor test looked for the ADR directories:
+        a git process and a walk of the whole tree, once per file, and a real
+        run took about 100 seconds. is_test() asks the same patterns the same
+        question without that lookup."""
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("css_is_test", SCRIPT)
+        css = importlib.util.module_from_spec(spec); spec.loader.exec_module(css)
+        paths = ("tests/payments/CaptureTests.cs", "src/Handler.cs", "openapi/payments.yaml",
+                 "docs/adr/0016-x.md", "README.md", "test/unit/test_capture.py")
+        expected = {p: css.classify(p) == "test" for p in paths}
+        self.assertTrue(any(expected.values()) and not all(expected.values()), expected)
+        with mock.patch.object(css, "adr_dirs", side_effect=AssertionError("looked for ADRs")), \
+                mock.patch.object(css, "_adr_patterns", side_effect=AssertionError("looked for ADRs")):
+            for p in paths:
+                self.assertEqual(expected[p], css.is_test(p), p)
 
     def test_the_configured_adr_directory_is_adr_surface(self):
         """`--adr-dir` honours `CTDD_ADR_DIR` / `.ctdd.json adrDir`; `classify()`
@@ -3446,7 +3469,9 @@ class CrossSkillAgreementTests(unittest.TestCase):
 
     def test_the_example_gate_order_matches_the_output_contract(self):
         """The file that exists because models copy examples demonstrated the plan
-        path last where the contract puts it first."""
+        path last where the contract puts it first. It also listed what follows
+        the path, the summary, the `Risk:` line and `Hold-out`, a list the block
+        outgrew in 0.43.0; it names the block now, not its parts."""
         skill = (self._skills() / "ctdd-change" / "SKILL.md").read_text(encoding="utf-8")
         wc = (self._skills() / "ctdd-change" / "references"
               / "worked-change.md").read_text(encoding="utf-8")
@@ -3456,7 +3481,8 @@ class CrossSkillAgreementTests(unittest.TestCase):
         gate = cp[cp.index("def gate_presentation"):]
         self.assertIn('out = [f"Plan: {plan_src} ({tier})"', gate,
                       "the gate block no longer leads with the plan path and tier")
-        self.assertIn("`Plan: <path> (<tier>)` goes to stdout first", wc)
+        self.assertIn("`Plan: <path> (<tier>)` goes to stdout first, then the rest of the "
+                      "block `check-plan.py --gate` prints, unaltered.", wc)
 
     def test_the_canonical_plan_addresses_every_always_case(self):
         """Rule 4 says never leave a coverage row unaddressed and the example IS

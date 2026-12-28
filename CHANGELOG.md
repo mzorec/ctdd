@@ -4,6 +4,27 @@
 
 _Docs and other non-runtime edits collect here and fold into the next runtime release. Version numbers move only when the skills, scripts, or hooks change._
 
+## 0.66.2 — 2026-12-18
+
+_Trigger: a real session. The agent making one pilot change reported three findings: after each compaction the resume note sent it to resume a spec kept in the plan folder, as a plan, at 5.4, which it did not follow; `check-plan.py` took about 100 seconds a run while the plan's preservation pins were not written yet; and a note written after the tests a `turns green:` clause names failed the plan as an unknown test. The owner asked for all three to be fixed. Each was reproduced before building, and no skill text changes. The reasoning and the counts are in `docs/pilot-findings.md`, Finding #67._
+
+**A spec beside the plans, a pin not written yet, and a note after the tests**
+
+- **A file is a plan when it holds at least three of the sections `check-plan.py` requires,** each line read alone and the categorical `Risk: … · contract: … · hold-out: …` line not at all. Only such a file can be the plan the resume note and the continue hook name, and `--next` refuses any other file with exit 2, saying it is not a plan. When the last of the session's tool calls to name a file in the plan folder names one that is not a plan, or one that cannot be read, the hooks say nothing, whatever else that call or a call sent with it names: a spec of the same change and a draft of the next cannot be told apart by their names. The hooks took every `.md` file in the plan folder for a plan, except the files the gate, a packet and `--as-built` leave.
+- **While a preservation pin is not written yet, the search for it asks each file in the repository only whether it is a test,** through `is_test()` in `check-spec-surface.py`: the patterns `classify()` reads, without the lookup of the ADR directories that `classify()` makes for a file that is neither a test nor a contract. That lookup started `git` and walked the repository once for each such file. On a synthetic repository of 800 files the search took 40 seconds and takes 0.03 now; the resume hook, which asks `--next`, took 99 seconds at 2,441 files, past its 30-second limit, and takes under half a second now.
+- **The list a `turns green:` clause names ends at its first full stop and space,** not the closing full stop of an abbreviation dotted between its letters, such as `e.g.`, and a note may follow; a sub-bullet under the clause, and a second `turns green:`, start the list again. After it, a backticked name is still a claim when a test bullet carries it or nearly does, as a misspelling would, and a wildcard still makes the clause vague; any other name there belongs to the note, and a NOTE line names it with its slice. The UNKNOWN TEST message says how the clause is read. Every backticked name to the end of the bullet was read as a test.
+- **Rejected, with their reasons:** naming the plan whose name a file of no plan continues when that file is named last, since a draft of the next change continues the old plan's name as a spec of the same change does, and the first repair of this release, which did so, sent the agent back to the old plan after such a draft; ending the list at a semicolon, colon, dash or bracket as well, since in the pilot's plans tests follow a semicolon or a colon inside the list, and the first build of this release, which ended it there, took one of them for a note; ending it at the full stop outright, which would leave 3 tests in one of the pilot's plans without an owner; and telling a plan by one line, since all 133 `.md` files of the pilot's plan folders that the gate did not leave carry a line the categorical pattern matches, the specs included. All four are in `docs/backlog.md`.
+- **Sizes.** No skill text changes; the `ctdd-change` route stays 53,009 and its ratchet 53,050. The suites count 1,116 passing and 1 skipped; they counted 1,091 and 1.
+
+## 0.66.1 — 2026-12-15
+
+_Trigger: pilot intent — told that step 6 of the worked change still listed the gate block as the summary, the `Risk:` line and `Hold-out`, the owner asked for it to be fixed. Intent-born. One sentence of a `ctdd-change` reference changes, on the owner's word; its wording is the agent's._
+
+**Step 6 of the worked change shows the gate block as it is**
+
+- **Step 6 says the gate block goes out as `check-plan.py --gate` prints it,** the plan's path first, instead of listing its parts. The list named the summary, the `Risk:` line and `Hold-out`, and the block outgrew it in 0.43.0, when the gate began printing `Behavior flow`, `Known gaps`, `Assumptions` and `Uncovered or ambiguous` as well. A guard now holds the whole sentence, where it held only the path's place in it.
+- **Sizes.** The `ctdd-change` route is 53,009, down from 53,031; its ratchet stays at 53,050. The suites count 1,091 passing and 1 skipped, as before.
+
 ## 0.66.0 — 2026-12-15
 
 _Trigger: pilot intent — the owner liked the judgment calls the hand-over shows since 0.62.0 and asked for the same at the plan, with nothing in it that repeats `You can refuse:`, `You act:`, `BLOCKING` or the `Risk:` line. Intent-born. Three lines of `ctdd-change` change, with the owner's approval of the wording. The reasoning and the counts are in `docs/pilot-findings.md`, Finding #66._

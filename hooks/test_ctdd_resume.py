@@ -30,6 +30,15 @@ HOOK = str(HERE / "ctdd-resume.py")
 CHECK_PLAN = str(HERE.parent / "scripts" / "check-plan.py")
 NL = chr(10)
 
+# A spec as brainstorming leaves one in the plan folder: a blank line, a line
+# the categorical pattern matches, as every file in the pilot's plan folders
+# had, and two of the plan's sections. Read across lines, that was three.
+SPEC = NL.join(["# A refund may be partial", "",
+                "Risk: normal \u00b7 contract: additive \u00b7 hold-out: not required", "",
+                "## Goals", "- A refund may return part of an order.", "",
+                "## Assumptions", "- The order is paid.", "",
+                "## Verification", "- A partial refund shows on the order.", ""])
+
 
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -433,6 +442,108 @@ class ResumeNoteTests(unittest.TestCase):
         both = tool_call(command="diff docs/plans/refunds.md docs/plans/orders.md")
         self.assertIn("for docs/plans/orders.md.",
                       self.note(self.p.hook(self.p.transcript(skill_call(), both))))
+
+    def test_a_spec_in_the_plan_folder_is_not_taken_for_the_plan(self):
+        """A real session kept a brainstormed spec beside its plan. Named last,
+        the spec was taken for the plan, and after each compaction the note sent
+        the agent to resume it at step 5.4: `--next` lints what it is given. A
+        file holding fewer than three of the plan's sections is not a plan, and
+        named last it leaves no note, even when its name continues the plan's:
+        `orders.spec.md` and a successor's `orders.v2.md` cannot be told apart
+        by name, and the second cold read of 0.66.2 found the successor's draft
+        resumed as the old plan."""
+        self.p.plan("orders", "red")
+        self.p.put("orders.spec.md", SPEC)
+        self.p.put("orders.v2.md", SPEC)
+        checked = tool_call(command="python3 check-plan.py docs/plans/orders.md")
+        for name in ("orders.spec.md", "orders.v2.md"):
+            for tool in (tool_call("Read", file_path="docs/plans/" + name),
+                         tool_call("Write", file_path="docs/plans/" + name, content="x")):
+                self.assert_silent(self.p.hook(self.p.transcript(skill_call(), checked, tool)))
+
+    def test_the_last_call_to_name_a_file_of_no_plan_leaves_no_note(self):
+        """Found by the second cold read of 0.66.2: offsets in a call's
+        different inputs were compared as one string, so a plan named in a
+        spec's text, an edit, a command's description or later in the same
+        command won over the spec the call wrote. The call is the unit: when
+        the last one to name a file in the plan folder names a file of no plan,
+        there is no note, whatever else it names. Calls sent together are one:
+        the harness writes each on a line of its own, with the message's id,
+        and every pilot transcript holds one call to a line."""
+        self.p.plan("orders", "red")
+        self.p.put("refunds-design.md", SPEC)
+        spec, plan = "docs/plans/refunds-design.md", "docs/plans/orders.md"
+        checked = tool_call(command="python3 check-plan.py " + plan)
+        together = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_91", "name": "Read", "input": {"file_path": plan}},
+            {"type": "tool_use", "id": "toolu_92", "name": "Write",
+             "input": {"file_path": spec, "content": "x"}}]}}
+        for last in (tool_call("Write", file_path=spec, content="Follows " + plan + "."),
+                     tool_call("Write", file_path=spec, content=plan + " is the plan before."),
+                     tool_call("Edit", file_path=spec, old_string="x", new_string="See " + plan),
+                     tool_call(command="git add " + spec, description="stage it beside " + plan),
+                     tool_call(command="cat " + spec + " " + plan),
+                     together):
+            self.assert_silent(self.p.hook(self.p.transcript(skill_call(), checked, last)))
+        for first, second in ((("Write", {"file_path": spec, "content": "x"}), ("Read", {"file_path": plan})),
+                              (("Read", {"file_path": plan}), ("Write", {"file_path": spec, "content": "x"}))):
+            lines = [{"type": "assistant", "message": {"id": "msg_77", "role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_9" + str(i), "name": tool, "input": inputs}]}}
+                for i, (tool, inputs) in enumerate((first, second))]
+            result = {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_90", "content": "read " + plan}]}}
+            for shape in ([lines[0], lines[1]], [lines[0], result, lines[1]]):
+                t = self.p.transcript(skill_call(), checked, *shape)
+                self.assert_silent(self.p.hook(t))
+        alone = [{"type": "assistant", "message": {"id": "msg_7" + str(i), "role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_8" + str(i), "name": tool, "input": inputs}]}}
+            for i, (tool, inputs) in enumerate((("Write", {"file_path": spec, "content": "x"}),
+                                                ("Read", {"file_path": plan})))]
+        note = self.note(self.p.hook(self.p.transcript(skill_call(), checked, *alone)))
+        self.assertIn("for docs/plans/orders.md.", note)
+
+    def test_a_file_in_the_plan_folder_that_cannot_be_read_is_no_plan(self):
+        """Found by the third cold read of 0.66.2: a `.md` that cannot be opened,
+        here a folder named like one, fell out of both lists, so a call naming
+        it last was read past to the plan before it. 0.66.1 took it for a plan,
+        which `--next` could not read, and said nothing."""
+        self.p.plan("orders", "red")
+        (self.p.root / self.p.plan_dir / "refunds-design.md").mkdir()
+        t = self.p.transcript(skill_call(),
+                              tool_call(command="python3 check-plan.py docs/plans/orders.md"),
+                              tool_call(command="ls docs/plans/refunds-design.md"))
+        self.assert_silent(self.p.hook(t))
+
+    def test_a_plan_whose_name_continues_a_file_of_no_plan_is_found(self):
+        """Where `orders.v2.md` is written, `orders` is found as well: the
+        longest name found at one place is the one written."""
+        self.p.plan("orders.v2", "red")
+        self.p.put("orders.md", SPEC)
+        t = self.p.transcript(skill_call(),
+                              tool_call(command="python3 check-plan.py docs/plans/orders.v2.md"))
+        self.assertIn("for docs/plans/orders.v2.md.", self.note(self.p.hook(t)))
+
+    def test_a_file_of_no_plan_named_last_gets_no_note(self):
+        """Named after the plan, a file of the plan folder that is not a plan,
+        and whose name continues none, is where the session went next: a spec
+        for other work, a note. The plan named before it may be a change the
+        human has moved away from, so the note does not name it."""
+        self.p.plan("orders", "red")
+        self.p.put("refunds-design.md", SPEC)
+        checked = tool_call(command="python3 check-plan.py docs/plans/orders.md")
+        for tool in (tool_call("Read", file_path="docs/plans/refunds-design.md"),
+                     tool_call("Write", file_path="docs/plans/refunds-design.md", content="x")):
+            self.assert_silent(self.p.hook(self.p.transcript(skill_call(), checked, tool)))
+        # Named before the plan, it is a file the session read on the way.
+        read = tool_call("Read", file_path="docs/plans/refunds-design.md")
+        self.assertIn("for docs/plans/orders.md.",
+                      self.note(self.p.hook(self.p.transcript(skill_call(), read, checked))))
+
+    def test_a_spec_with_no_plan_beside_it_gets_no_note(self):
+        self.p.put("orders.spec.md", SPEC)
+        t = self.p.transcript(skill_call(),
+                              tool_call("Read", file_path="docs/plans/orders.spec.md"))
+        self.assert_silent(self.p.hook(t))
 
     def test_a_plan_whose_name_starts_another_is_not_mistaken_for_it(self):
         self.p.plan("orders", "pins")

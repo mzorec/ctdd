@@ -139,6 +139,7 @@ Exit 2 = usage or input error, or a settings file that cannot be read.
 """
 
 import contextlib
+import difflib
 import importlib.util
 import hashlib
 import io
@@ -580,6 +581,18 @@ def _names_a_test(text):
 # rather than text. One definition of "the tests a lane names" in this file.
 _TURNS_GREEN = re.compile(r"turns\s+green\s*:", re.I)
 _TICK = re.compile(r"`([^`\n]+)`")
+# Where the list a `turns green:` clause names ends, when it falls between two
+# of its names: a full stop and a space, not the closing full stop of an
+# abbreviation dotted between its letters, such as `e.g.`. In the pilot's plans 20 names that are tests came after a
+# semicolon and 20 after a colon; the note a real plan failed on came after a
+# full stop.
+_LIST_BREAK = re.compile(r"(?<!\.[A-Za-z])\.\s")
+# A sub-bullet's marker, at the start of a line the bullet runs on to. Each
+# sub-bullet is an item of the list, and its own full stop ends only that item.
+_SUB_MARK = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+# After the list, a name this close to a test bullet's (difflib's ratio, which
+# lets about one letter in ten differ) is a misspelt claim, not a note.
+NEAR = 0.9
 _PATH_SUB = re.compile(r"^\s+[-*]\s+path\s*:\s*`([^`\n]+)`", re.I)
 
 
@@ -666,13 +679,22 @@ def _file_listings(text):
     return "\n".join(out)
 
 
-def slice_claims(text):
-    """([(owner_path, [exact test names])], [(owner, clause, wildcards)]).
+def slice_claims(text, known, noted=None):
+    """([(owner_path, [exact test names], tokens)], [(owner, clause, wildcards)]).
 
     The second list is every `turns green:` clause that names no backticked
     test or names one by wildcard. Those are rejected, not expanded: expanding
     "every `Discovery_*` test" would hide exactly the vagueness this exists to
     surface. Rule 9's exactness for paths applies to the tests a slice claims.
+
+    The list a clause names ends at the first `_LIST_BREAK` between two of its
+    names, and a note may follow it. Every name to the end of the bullet was
+    read as a test, so a real plan's note failed as an UNKNOWN TEST. After the
+    break a name is still claimed when `known`, the names the test bullets
+    carry, holds it or a name NEAR it, and a wildcard is still vague. Any
+    other name there is the note's, and goes into `noted` as (owner, name), so
+    the run says so. A sub-bullet under the clause, and a second `turns
+    green:`, start the list again.
     """
     lines = text.split("\n")
     pat = dict(REQUIRED)["implementation slices"]
@@ -693,16 +715,43 @@ def slice_claims(text):
         break
     claims, bad = [], []
     for b in bullets:
-        joined = " ".join(l.strip() for l in b)
+        parts, items, at = [b[0].strip()], [], len(b[0].strip())
+        for l in b[1:]:
+            line, mark = l.strip(), _SUB_MARK.match(l.strip())
+            at += 1                                 # the space the lines are joined with
+            if mark:
+                line = line[mark.end():]
+                items.append(at)
+            parts.append(line)
+            at += len(line)
+        joined = " ".join(parts)
         m = _TURNS_GREEN.search(joined)
         if not m:
             continue
         ticks = _TICK.findall(joined[:m.start()])
         owner = ticks[0].strip() if ticks else joined.lstrip("-* ")[:60]
-        names = [t.strip() for t in _TICK.findall(joined[m.end():])]
+        clause = joined[m.end():]
+        items = sorted([i - m.end() for i in items if i >= m.end()]
+                       + [again.end() for again in _TURNS_GREEN.finditer(clause)])
+        names, past_list, last = [], False, None
+        for tick in _TICK.finditer(clause):
+            if last is not None:
+                begun = [i for i in items if last <= i <= tick.start()]
+                if begun:
+                    past_list = False
+                if _LIST_BREAK.search(clause[begun[-1] if begun else last:tick.start()]):
+                    past_list = True
+            last = tick.end()
+            name = tick.group(1).strip()
+            if past_list and name not in known and not re.search(r"[*?]", name) \
+                    and not difflib.get_close_matches(name, known, 1, NEAR):
+                if noted is not None:
+                    noted.append((owner, name))
+                continue
+            names.append(name)
         wild = [t for t in names if re.search(r"[*?]", t)]
         if not names or wild:
-            bad.append((owner, joined[m.end():].strip()[:80], wild))
+            bad.append((owner, clause.strip()[:80], wild))
             continue
         claims.append((owner, names, [t.strip() for t in ticks]))
     return claims, bad
@@ -865,6 +914,30 @@ def required_for(tier):
     return [(n, rx) for n, rx in REQUIRED if n in allowed]
 
 
+# A plan folder keeps specs, designs and notes beside the plans. In the pilot's
+# plan folders, each of the 13 files of 133 that were not plans held one of the
+# sections above at the most, and each plan held eight or more.
+PLAN_MIN_SECTIONS = 3
+
+
+def is_plan(text):
+    """Whether `text` holds at least PLAN_MIN_SECTIONS of REQUIRED's sections,
+    outside fences. Each line is read alone, and the categorical `Risk: … ·
+    contract: … · hold-out: …` line not at all: every plan and spec in the
+    pilot's plan folders carried one, and the `risk level` pattern matches it.
+    Read across lines, as the lint reads, that pattern started on a blank line
+    and reached the categorical line below, so a spec with two of the sections
+    passed for a plan, and a run of blank lines cost its length squared."""
+    lines = [l for l in strip_fences(text).split("\n") if not CATEGORICAL_LINE.search(l)]
+    found = 0
+    for _name, pat in REQUIRED:
+        if any(re.match(pat, l, re.I) for l in lines):
+            found += 1
+            if found >= PLAN_MIN_SECTIONS:
+                return True
+    return False
+
+
 def _load_surface():
     """Import the sibling classifier so 'spec surface' has one definition."""
     path = Path(__file__).resolve().parent / "check-spec-surface.py"
@@ -1012,7 +1085,7 @@ def pin_path_findings(text, root):
         for fn in filenames:
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root).replace("\\", "/")
-            if surface.classify(rel) != "test":
+            if not surface.is_test(rel):
                 continue
             try:
                 with open(full, encoding="utf-8", errors="replace") as fh:
@@ -2592,6 +2665,9 @@ def next_step(plan_file):
     if TRIVIAL.search(text):
         return {"code": 2, "why": "this is a trivial-risk declaration, which has no "
                                   "gate and leaves no evidence files to read"}
+    if not is_plan(text):
+        return {"code": 2, "why": f"this file holds fewer than {PLAN_MIN_SECTIONS} of the "
+                                  "sections a plan requires, so it is not a plan"}
     revision = plan_revision(text)
     name = os.path.splitext(os.path.basename(plan_file))[0]
     items = []
@@ -3866,7 +3942,16 @@ def main(argv=None):
     # and large), which is exactly when a plan has new behaviour to place.
     if any(n == "implementation slices" for n, _ in required):
         tests = lane_tests(text, "new-behavior")
-        claims, vague = slice_claims(text)
+        known = {n for n, _ in tests} | {n for n, _ in lane_tests(text, "preservation")}
+        noted = []
+        claims, vague = slice_claims(text, known, noted)
+        by_slice = {}
+        for owner, name in noted:
+            by_slice.setdefault(owner, []).append(f"`{name}`")
+        for owner, names in by_slice.items():
+            print("check-plan: NOTE — read as a note, not as a test, after the full stop "
+                  "that ends a `turns green:` list, because no test bullet carries the "
+                  f"name: {', '.join(names)} (slice `{owner}`).")
         if vague:
             print("check-plan: VAGUE OWNERSHIP — `turns green:` must name each test "
                   "exactly:")
@@ -3883,12 +3968,18 @@ def main(argv=None):
         for owner, names, tokens in claims:
             for nm in names:
                 owners.setdefault(nm, []).append((owner, tokens))
-        known = {n for n, _ in tests} | {n for n, _ in lane_tests(text, "preservation")}
         unknown = sorted(set(owners) - known)
         if unknown:
             print("check-plan: UNKNOWN TEST in `turns green:` — " + ", ".join(unknown))
             print("No test bullet names it. A misspelt claim orphans the real test "
                   "silently; fix the name on one side.")
+            print("The list after `turns green:` runs to its first full stop and space, "
+                  "not counting the closing full stop of an abbreviation dotted between its "
+                  "letters, such as `e.g.`. A sub-bullet under it, and a second `turns "
+                  "green:`, each start the list again. After that full stop, a backticked "
+                  "name is a test when a test bullet carries it or nearly does, as a "
+                  "misspelling would, and a wildcard still makes the clause vague; any other "
+                  "name is read as a note.")
             return 1
         root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
         layers = configured_layers(root)

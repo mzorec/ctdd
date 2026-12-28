@@ -392,6 +392,16 @@ def classify(path):
         lambda: ADR_PATTERNS if ADR_PATTERNS is not None else _adr_patterns())
 
 
+def is_test(path):
+    """Whether one path is test surface: classify()'s answer, without the
+    lookup of the ADR directories it makes for a path that is neither a
+    contract nor a test, which starts git and walks the repository.
+    check-plan asks this of every file in a repository, and through
+    classify() one run took about 100 seconds."""
+    ensure_patterns_loaded()
+    return _class_under(path, CONTRACT_PATTERNS, TEST_PATTERNS, lambda: ()) == "test"
+
+
 STATUS_WORD = {"A": "added", "M": "modified", "D": "deleted", "T": "type-changed"}
 
 EARLIER_SETTINGS = "  (surface under the settings the diff base had, not under these)"

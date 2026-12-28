@@ -96,17 +96,45 @@ def _strings(value):
             yield from _strings(inner)
 
 
-def plan_stems(folder):
-    """The plans in `folder`, by file name without `.md`."""
+def plan_stems(folder, check_plan=None, others=None):
+    """The plans in `folder`, by file name without `.md`. A spec or a note kept
+    beside them ends in `.md` too, and is left out by what it holds; when
+    `others` is a list, those files' names go into it, and so do the names of
+    files that cannot be read, which are no plan the hooks could resume."""
     try:
         names = os.listdir(folder)
     except OSError:
         return []
-    return [n[:-3] for n in names if n.endswith(".md") and not n.endswith(NOT_PLANS)]
+    check_plan = check_plan or _check_plan()
+    stems = []
+    for n in names:
+        if not n.endswith(".md") or n.endswith(NOT_PLANS):
+            continue
+        try:
+            with open(os.path.join(folder, n), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            if others is not None:
+                others.append(n[:-3])
+            continue
+        if check_plan.is_plan(text):
+            stems.append(n[:-3])
+        elif others is not None:
+            others.append(n[:-3])
+    return stems
 
 
-def read_transcript(path, plan_dir, stems):
+def read_transcript(path, plan_dir, stems, others=()):
     """(ctdd-change ran here, the plan its tools named last).
+
+    `others` are the plan folder's `.md` files that are not plans. When the
+    last record whose tool calls name a file in the plan folder names one of
+    them, no plan is returned, whatever else it names: a spec, a draft or a
+    note written or read after the plan may be work the human has moved to,
+    and its name cannot say whether it belongs to the plan (`orders.spec.md`)
+    or follows it (`orders.v2.md`). The unit is a message, because offsets in
+    a call's different inputs cannot be compared, nor calls sent together: the
+    harness writes each call on a line of its own, with the message's id.
 
     A plan is found by its stem after the plan directory, not by a path ending
     in `.md`: one session reached its plan only through a shell variable,
@@ -114,11 +142,13 @@ def read_transcript(path, plan_dir, stems):
     Lines are filtered as bytes before any is parsed, because a transcript
     runs to a hundred megabytes.
     """
-    ran, last = False, (-1, -1, "")
+    ran, last, latest, other_last = False, (-1, -1, ""), -1, False
+    unit, message_id = -1, None
+    plans = set(stems)
     slashed = plan_dir.encode("utf-8")
     escaped = plan_dir.replace("/", "\\\\").encode("utf-8")
     finders = [(stem, re.compile(re.escape(plan_dir + "/" + stem) + r"(?![A-Za-z0-9_-])"))
-               for stem in stems]
+               for stem in list(stems) + list(others)]
     with open(path, "rb") as fh:
         for n, raw in enumerate(fh):
             about_skill = not ran and b"ctdd-change" in raw
@@ -135,20 +165,33 @@ def read_transcript(path, plan_dir, stems):
                 ran = True
             if not about_plan:
                 continue
-            content = (record.get("message") or {}).get("content")
-            for block in content if isinstance(content, list) else []:
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
+            message = record.get("message") or {}
+            content = message.get("content")
+            calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] \
+                if isinstance(content, list) else []
+            if not calls:
+                continue
+            if message.get("id") is None or message.get("id") != message_id:
+                unit, message_id = n, message.get("id")
+            for block in calls:
                 for text in _strings(block.get("input")):
                     text = text.replace("\\", "/")
+                    # Names found at one place are one name and longer ones
+                    # that continue it (`orders` where `orders.v2` is
+                    # written); the longest is the one written.
+                    found = {}
                     for stem, finder in finders:
                         for hit in finder.finditer(text):
-                            # Two names found at one place are one name and a
-                            # longer one that continues it (`orders` where
-                            # `orders.v2` is written). The longer sorts after
-                            # the shorter, so it is the one kept.
-                            last = max(last, (n, hit.start(), stem))
-    return ran, last[2] or None
+                            if len(stem) > len(found.get(hit.start(), "")):
+                                found[hit.start()] = stem
+                    for start, stem in found.items():
+                        if unit > latest:
+                            latest, other_last = unit, False
+                        if stem in plans:
+                            last = max(last, (n, start, stem))
+                        else:
+                            other_last = True
+    return ran, None if other_last else last[2] or None
 
 
 def resume_note(payload):
@@ -161,10 +204,11 @@ def resume_note(payload):
     os.chdir(cwd)       # the plan's path, and the files beside it, are read from here
     check_plan = _check_plan()
     plan_dir = check_plan.plan_dir(cwd)
-    stems = plan_stems(os.path.join(cwd, plan_dir))
+    others = []
+    stems = plan_stems(os.path.join(cwd, plan_dir), check_plan, others)
     if not stems:
         return None     # no plan to find, so the transcript is not read at all
-    ran, stem = read_transcript(payload["transcript_path"], plan_dir, stems)
+    ran, stem = read_transcript(payload["transcript_path"], plan_dir, stems, others)
     if not ran or stem is None:
         return None
     plan = f"{plan_dir}/{stem}.md"

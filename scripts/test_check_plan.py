@@ -6958,5 +6958,266 @@ class ProceedingAtTheGateTests(unittest.TestCase):
         self.assertEqual([], self.note(r))
 
 
+# A spec as brainstorming writes one into the plan folder: a title, a blank
+# line, a line the categorical pattern matches, as every file in the pilot's
+# plan folders had, two headings a plan has too, and headings of its own. The
+# cold read of 0.66.2 took this shape for a plan: read across lines, the
+# `risk level` pattern began on the blank line, the categorical line was not
+# excluded, and it made the third section.
+SPEC = NL.join([
+    "# A capture may be less than was authorized",
+    "",
+    "Risk: normal \u00b7 contract: additive \u00b7 hold-out: not required",
+    "",
+    "## Goals",
+    "- A merchant may capture less than was authorized.",
+    "",
+    "## Assumptions",
+    "- The authorization is still open.",
+    "",
+    "## Verification",
+    "The capture route takes an amount, and the rest of the authorization is released.",
+    "",
+])
+
+
+class PlanShapeTests(unittest.TestCase):
+    """Plan folders keep specs, designs and notes beside the plans. After a
+    compaction the resume hook took a spec for the plan, and `--next`, which
+    lints whatever it is given, sent the agent to fix it at step 5.4."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+
+    def test_a_plan_reads_as_a_plan_and_a_spec_does_not(self):
+        self.assertTrue(CP.is_plan(EXAMPLE))
+        self.assertTrue(CP.is_plan(FULL_PLAN))
+        self.assertFalse(CP.is_plan(SPEC))
+
+    def test_three_of_the_required_sections_make_a_plan(self):
+        """Every pilot plan holds at least eight of them, and every other file
+        in the plan folders one at the most. A section quoted in a fence does
+        not count, here or in the lint."""
+        two = NL.join(["# Capture notes", "",
+                       "Business requirement: one capture below the authorized amount.",
+                       "Known gaps: none.", ""])
+        self.assertFalse(CP.is_plan(two))
+        self.assertTrue(CP.is_plan(two + "Assumptions: none." + NL))
+        self.assertFalse(CP.is_plan(two + NL.join(["```", "Assumptions: none.", "```", ""])))
+
+    def test_a_run_of_blank_lines_costs_no_more_than_its_length(self):
+        """Read across lines, `^\\s*` at each blank line ran on through every
+        blank line after it, so a long run of them cost its length squared:
+        0.4 seconds at a thousand, minutes at twenty thousand, and each hook
+        reads every file in the plan folder. Ten thousand took a minute."""
+        import time
+        started = time.perf_counter()
+        self.assertFalse(CP.is_plan(NL * 10000 + "Business requirement: x" + NL))
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_next_says_a_spec_is_not_a_plan(self):
+        spec = self.dir / "orders.spec.md"
+        spec.write_text(SPEC, encoding="utf-8")
+        found = CP.next_step(str(spec))
+        self.assertEqual(2, found["code"])
+        self.assertIn("not a plan", found["why"])
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        r = subprocess.run([sys.executable, SCRIPT, str(spec), "--next"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
+        self.assertEqual(2, r.returncode, r.stdout)
+        self.assertIn("check-plan: --next cannot say where this stands: this file holds "
+                      "fewer than 3 of the sections a plan requires, so it is not a plan.",
+                      r.stdout)
+
+
+class PinWalkTests(unittest.TestCase):
+    """A pin not written yet sends the checker through the repository for its
+    name in some other test file. Each file there that was neither a test nor
+    a contract looked for the ADR directories again, which starts git and
+    walks the whole tree: once per file. A real run took about 100 seconds."""
+
+    PLAN = NL.join([
+        "Preservation pins",
+        "- `pin_not_written_yet` \u2014 legacy behavior",
+        "  - covers: what the code does today.",
+        "  - flow: 1.",
+        "  - path: `tests/test_pinned.py`.",
+        "- `pin_written_elsewhere` \u2014 legacy behavior",
+        "  - covers: another thing the code does today.",
+        "  - flow: 1.",
+        "  - path: `tests/test_pinned.py`.",
+        "",
+    ])
+
+    def test_the_walk_reads_the_tree_once_and_starts_no_git(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(root), True)
+        for i in range(30):
+            folder = root / "src" / f"m{i // 10}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"f{i}.txt").write_text("plain" + NL, encoding="utf-8")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_pinned.py").write_text(
+            "def test_other():" + NL + "    pass" + NL, encoding="utf-8")
+        (root / "tests" / "test_elsewhere.py").write_text(
+            "def pin_written_elsewhere():" + NL + "    pass" + NL, encoding="utf-8")
+        walks, gits = [], []
+        real_walk, real_run = os.walk, subprocess.run
+
+        def walk(*a, **k):
+            walks.append(a[0] if a else k.get("top"))
+            return real_walk(*a, **k)
+
+        def run_(args, *a, **k):
+            if args and args[0] == "git":
+                gits.append(list(args))
+            return real_run(args, *a, **k)
+
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(os, "walk", walk), \
+                mock.patch.object(subprocess, "run", run_):
+            wrong, unwritten = CP.pin_path_findings(self.PLAN, str(root))
+        self.assertEqual([("pin_not_written_yet", "tests/test_pinned.py")], unwritten)
+        self.assertEqual([("pin_written_elsewhere", ["tests/test_elsewhere.py"])],
+                         [(w[0], w[3]) for w in wrong])
+        self.assertEqual(1, len(walks), walks)
+        self.assertEqual([], gits)
+
+
+class TurnsGreenNoteTests(unittest.TestCase):
+    """A real plan noted something after the list a `turns green:` clause
+    names, and failed as an UNKNOWN TEST: every backticked name to the end of
+    the slice bullet was read as a test. After the full stop that ends the
+    list a name is still a claim when a test bullet carries it or nearly does,
+    and any other name is the note's, which a NOTE says. Both cold reads of
+    0.66.2 found a shape that let a claim pass as a note."""
+
+    FIRST = "turns green: `capture_succeeds_when_amount_is_below_authorized`."
+    LAST = "turns green: `capture_fails_when_released_remainder_is_recaptured`."
+
+    def plan(self, old, new):
+        self.assertEqual(1, EXAMPLE.count(old), old)
+        return EXAMPLE.replace(old, new, 1)
+
+    def test_a_note_after_the_list_is_not_read_as_a_test(self):
+        for note, names in ((". `CaptureService` keeps its public shape.", "`CaptureService`"),
+                            (". `CaptureService` and `CaptureResult` keep their public shape.",
+                             "`CaptureService`, `CaptureResult`")):
+            r = run(self.plan(self.FIRST, self.FIRST[:-1] + note))
+            self.assertEqual(0, r.returncode, note + NL + r.stdout)
+            self.assertIn("check-plan: NOTE \u2014 read as a note, not as a test, after the full "
+                          "stop that ends a `turns green:` list, because no test bullet "
+                          "carries the name: " + names + " (slice "
+                          "`payments/domain/CaptureService.cs`).", r.stdout)
+
+    def test_only_a_full_stop_ends_the_list(self):
+        """A semicolon parted two tests in 20 pilot clauses, a colon in 20, and
+        neither came before a name that was surely a note. The cold read's
+        plan listed a test with no bullet after a semicolon, and it passed."""
+        for sign in ("; ", ": ", " (", " \u2014 ", " \u2013 ", " - ", "\u2014", " ["):
+            r = run(self.plan(self.FIRST, self.FIRST[:-1] + sign
+                              + "`capture_succeeds_when_amount_is_partial`."))
+            self.assertEqual(1, r.returncode, repr(sign) + NL + r.stdout)
+            self.assertIn("UNKNOWN TEST in `turns green:` \u2014 "
+                          "capture_succeeds_when_amount_is_partial", r.stdout, repr(sign))
+
+    def test_a_list_down_the_page_is_one_list(self):
+        """Each sub-bullet under `turns green:` is an item of the list, and its
+        own full stop ends only that item. The first build read a sub-bullet's
+        `- ` as a spaced hyphen and its `2. ` as a full stop; the repair after
+        it let an item ending in a full stop end the whole list. Either way an
+        item after the first was a note, and a test it named with no bullet
+        passed."""
+        unlisted = "capture_is_refused_for_a_closed_authorization"
+        for first, second in (("- ", "- "), ("* ", "* "), ("+ ", "+ "),
+                              ("1. ", "2. "), ("1) ", "2) ")):
+            for tail in ("", " \u2014 the smallest amount.",
+                         " \u2014 the smallest amount. `CaptureService` keeps its shape."):
+                listed = ("turns green:" + NL
+                          + "  " + first + "`capture_succeeds_when_amount_is_one_cent`" + tail + NL
+                          + "  " + second + "`capture_fails_when_released_remainder_is_recaptured`"
+                          + tail)
+                r = run(self.plan(self.LAST, listed))
+                self.assertEqual(0, r.returncode, repr((first, tail)) + NL + r.stdout)
+                r = run(self.plan(self.LAST, listed.replace(
+                    "capture_fails_when_released_remainder_is_recaptured", unlisted)))
+                self.assertEqual(1, r.returncode, repr((first, tail)) + NL + r.stdout)
+                self.assertIn("UNKNOWN TEST in `turns green:` \u2014 " + unlisted, r.stdout,
+                              repr((first, tail)))
+
+    def test_a_full_stop_ends_the_list_only_with_a_space_after_it(self):
+        """The hint and the docs say a full stop and a space; a full stop
+        right before the next name is part of how the list is written."""
+        unlisted = "capture_is_refused_for_a_closed_authorization"
+        for sign in (".", ", e.g. ", ", i.e. "):
+            r = run(self.plan(self.FIRST, self.FIRST[:-1] + sign + "`" + unlisted + "`."))
+            self.assertEqual(1, r.returncode, repr(sign) + NL + r.stdout)
+            self.assertIn("UNKNOWN TEST in `turns green:` \u2014 " + unlisted, r.stdout, repr(sign))
+
+    def test_a_name_inside_the_list_is_still_a_claim(self):
+        r = run(self.plan(self.FIRST, self.FIRST[:-1] + ", `CaptureService`."))
+        self.assertEqual(1, r.returncode, r.stdout)
+        self.assertIn("UNKNOWN TEST in `turns green:` \u2014 CaptureService", r.stdout)
+        self.assertIn("The list after `turns green:` runs to its first full stop and space, "
+                      "not counting the closing full stop of an abbreviation dotted between its "
+                      "letters, such as `e.g.`. A sub-bullet under it, and a second `turns "
+                      "green:`, each start the list again. After that full stop, a backticked "
+                      "name is a test when a test bullet carries it or nearly does, as a "
+                      "misspelling would, and a wildcard still makes the clause vague; any other "
+                      "name is read as a note.", r.stdout)
+
+    def test_a_test_named_after_a_break_is_still_claimed(self):
+        """The last slice's test, named only after a full stop: still a claim,
+        so no test is left without an owner."""
+        r = run(self.plan(self.LAST, "turns green: `capture_succeeds_when_amount_is_one_cent`. "
+                                     "With it, `capture_fails_when_released_remainder_is_recaptured`."))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertNotIn("check-plan: NOTE \u2014 read as a note", r.stdout)
+
+    def test_a_second_turns_green_starts_its_list_again(self):
+        """Found by the third cold read of 0.66.2: the first name of a second
+        `turns green:` clause after the full stop was read as a note, so a test
+        with no bullet passed, on the line or on the next one."""
+        unlisted = "capture_is_refused_for_a_closed_authorization"
+        for joint in (". After the backfill, turns green: `",
+                      "." + NL + "  After the backfill it turns green: `"):
+            r = run(self.plan(self.FIRST, self.FIRST[:-1] + joint + unlisted + "`."))
+            self.assertEqual(1, r.returncode, repr(joint) + NL + r.stdout)
+            self.assertIn("UNKNOWN TEST in `turns green:` \u2014 " + unlisted, r.stdout, repr(joint))
+            self.assertNotIn("check-plan: NOTE \u2014 read as a note", r.stdout, repr(joint))
+
+    def test_a_name_further_from_every_test_is_the_notes(self):
+        """A name read as a misspelling lets about one letter in ten differ
+        (NEAR). One that differs from the closest test bullet's by more, here
+        by a word, is the note's even when it reads like a test."""
+        other = "capture_succeeds_when_amount_is_one_dollar"
+        r = run(self.plan(self.FIRST, self.FIRST[:-1] + ". Not `" + other + "`, which comes later."))
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertIn("check-plan: NOTE \u2014 read as a note", r.stdout)
+        self.assertIn("`" + other + "`", r.stdout)
+
+    def test_a_misspelt_name_after_the_full_stop_is_still_a_claim(self):
+        """A name after the full stop that nearly matches a test bullet's is a
+        misspelt claim, not a note. Read as a note, it passed whenever another
+        slice claimed the real test, and the NOTE printed outside the gate
+        block, where the human does not read."""
+        misspelt = "capture_fails_when_released_remainder_is_recaptued"
+        for old, new in (
+                (self.LAST, "turns green: `capture_succeeds_when_amount_is_one_cent`. "
+                            "With it, `" + misspelt + "`."),
+                (self.FIRST, self.FIRST[:-1] + ". With it, `" + misspelt + "`.")):
+            r = run(self.plan(old, new))
+            self.assertEqual(1, r.returncode, r.stdout)
+            self.assertIn("UNKNOWN TEST in `turns green:` \u2014 " + misspelt, r.stdout)
+            self.assertNotIn("check-plan: NOTE \u2014 read as a note", r.stdout)
+
+    def test_a_wildcard_after_a_break_is_still_vague(self):
+        r = run(self.plan(self.FIRST, self.FIRST[:-1] + ". Also every `capture_*` test."))
+        self.assertEqual(1, r.returncode, r.stdout)
+        self.assertIn("VAGUE OWNERSHIP", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

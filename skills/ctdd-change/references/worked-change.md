@@ -52,7 +52,7 @@ CTDD-Plan: docs/plans/PAY-123-partial-capture.md
 
 ## Step 6 — gate
 
-`Plan: <path> (<tier>)` goes to stdout first, then the summary verbatim, the categorical `Risk:` line, and the `Hold-out` block in full. Nothing else is written. The human answers the BLOCKING question and approves in one message:
+`Plan: <path> (<tier>)` goes to stdout first, then the rest of the block `check-plan.py --gate` prints, unaltered. Nothing else is written. The human answers the BLOCKING question and approves in one message:
 
 ```
 Human: release the remainder when the authorization expires. Approved.

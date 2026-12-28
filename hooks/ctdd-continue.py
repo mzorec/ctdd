@@ -279,10 +279,11 @@ def decide(payload):
     resume = _sibling("ctdd-resume.py", "ctdd_resume_for_continue")
     check_plan = resume._check_plan()
     plan_dir = check_plan.plan_dir(cwd)
-    stems = resume.plan_stems(os.path.join(cwd, plan_dir))
+    others = []
+    stems = resume.plan_stems(os.path.join(cwd, plan_dir), check_plan, others)
     if not stems:
         return None     # no plan to find, so the whole transcript is not read at all
-    ran, stem = resume.read_transcript(payload["transcript_path"], plan_dir, stems)
+    ran, stem = resume.read_transcript(payload["transcript_path"], plan_dir, stems, others)
     if not ran or stem is None:
         return None
     found = check_plan.next_step(f"{plan_dir}/{stem}.md")
